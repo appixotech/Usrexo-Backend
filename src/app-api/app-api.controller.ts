@@ -27,7 +27,7 @@ import {
   RentalUnit,
   ReportTargetType,
 } from '@prisma/client';
-import { createHash, randomBytes } from 'crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { normalizePhone } from '../auth/auth.module';
 import { AppAuthGuard, AuthPayload, CurrentUser } from '../common/guards';
@@ -720,6 +720,76 @@ export class AppApiController {
 
   @ApiBearerAuth()
   @UseGuards(AppAuthGuard)
+  @ApiOperation({ summary: 'Create a Razorpay order for a PAYMENT_PENDING booking' })
+  @Post('bookings/:id/razorpay-order')
+  async createRazorpayOrder(@CurrentUser() user: AuthPayload, @Param('id') id: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id },
+      include: {
+        renter: { select: { name: true, email: true, phone: true } },
+        product: { select: { name: true } },
+      },
+    });
+    if (!booking || booking.renterId !== user.sub) {
+      throw new ForbiddenException('Not the renter');
+    }
+    if (booking.status !== BookingStatus.PAYMENT_PENDING && booking.status !== BookingStatus.ACCEPTED) {
+      throw new BadRequestException('Booking is not awaiting payment');
+    }
+
+    const keyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
+    const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
+    if (!keyId || !keySecret) {
+      return {
+        configured: false,
+        amount: booking.totalPayable * 100,
+        currency: 'INR',
+      };
+    }
+
+    const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+    const res = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${authHeader}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        amount: booking.totalPayable * 100, // INR -> paise
+        currency: 'INR',
+        receipt: booking.code.slice(0, 40),
+        notes: {
+          bookingId: booking.id,
+          bookingCode: booking.code,
+          renterId: user.sub,
+        },
+      }),
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text();
+      throw new BadRequestException(`Razorpay order creation failed: ${errBody}`);
+    }
+
+    const order = (await res.json()) as { id: string; amount: number; currency: string };
+    return {
+      configured: true,
+      keyId,
+      orderId: order.id,
+      amount: order.amount,
+      currency: order.currency,
+      name: 'Usrexo',
+      description: `${booking.product?.name ?? 'Rental'} (${booking.code})`,
+      prefill: {
+        name: booking.renter?.name ?? '',
+        email: booking.renter?.email ?? '',
+        contact: booking.renter?.phone?.replace(/\s+/g, '') ?? '',
+      },
+    };
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
   @Post('bookings/:id/pay')
   async payBooking(
     @CurrentUser() user: AuthPayload,
@@ -732,8 +802,28 @@ export class AppApiController {
       throw new BadRequestException('Booking is not awaiting payment');
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      const ref = 'RZP_' + randomBytes(6).toString('hex').toUpperCase();
+    const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
+    const keyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
+    let gatewayRef = 'RZP_' + randomBytes(6).toString('hex').toUpperCase();
+
+    if (keyId && keySecret) {
+      if (!body.razorpayOrderId || !body.razorpayPaymentId || !body.razorpaySignature) {
+        throw new BadRequestException(
+          'Missing Razorpay payment confirmation fields (orderId, paymentId, signature)',
+        );
+      }
+      const expected = createHmac('sha256', keySecret)
+        .update(`${body.razorpayOrderId}|${body.razorpayPaymentId}`)
+        .digest('hex');
+      const a = Buffer.from(expected, 'utf8');
+      const b = Buffer.from(body.razorpaySignature, 'utf8');
+      if (a.length !== b.length || !timingSafeEqual(a, b)) {
+        throw new BadRequestException('Invalid Razorpay payment signature');
+      }
+      gatewayRef = body.razorpayPaymentId;
+    }
+
+    const result = await this.prisma.$transaction(async (tx) => {
       await tx.payment.create({
         data: {
           bookingId: booking.id,
@@ -746,7 +836,7 @@ export class AppApiController {
           method: body.method,
           status: PaymentStatus.DEPOSIT_HELD,
           depositStatus: DepositStatus.HELD,
-          gatewayRef: ref,
+          gatewayRef,
         },
       });
       await tx.payout.create({
@@ -779,7 +869,7 @@ export class AppApiController {
           timeline: {
             create: {
               status: 'CONFIRMED',
-              note: `Paid via ${body.method} (${ref}). Handover OTP active.`,
+              note: `Paid via ${body.method} (${gatewayRef}). Handover OTP active.`,
               actorId: user.sub,
             },
           },
@@ -787,6 +877,14 @@ export class AppApiController {
         include: { timeline: true, payment: true },
       });
     });
+
+    await this.push.sendToUser(
+      booking.ownerId,
+      'Booking confirmed & paid!',
+      `Renter paid for ${booking.code}. Ready for OTP handover.`,
+      { bookingId: booking.id },
+    );
+    return result;
   }
 
   @ApiBearerAuth()

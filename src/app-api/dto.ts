@@ -318,6 +318,21 @@ export class PayBookingDto {
   @ApiProperty({ enum: PaymentMethod })
   @IsEnum(PaymentMethod)
   method!: PaymentMethod;
+
+  @ApiPropertyOptional({ description: 'Razorpay Order ID returned by /razorpay-order' })
+  @IsOptional()
+  @IsString()
+  razorpayOrderId?: string;
+
+  @ApiPropertyOptional({ description: 'Razorpay Payment ID returned by Checkout SDK' })
+  @IsOptional()
+  @IsString()
+  razorpayPaymentId?: string;
+
+  @ApiPropertyOptional({ description: 'Razorpay HMAC-SHA256 signature returned by Checkout SDK' })
+  @IsOptional()
+  @IsString()
+  razorpaySignature?: string;
 }
 
 export class VerifyOtpActionDto {
