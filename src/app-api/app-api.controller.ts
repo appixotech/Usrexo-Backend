@@ -67,6 +67,12 @@ const ACTIVE_BOOKING_STATUSES: BookingStatus[] = [
 @ApiTags('App API')
 @Controller('api/v1')
 export class AppApiController {
+  private homeCache: { data: unknown; expiresAt: number } | null = null;
+
+  private invalidateHomeCache() {
+    this.homeCache = null;
+  }
+
   constructor(
     private prisma: PrismaService,
     private push: PushNotificationService,
@@ -92,32 +98,60 @@ export class AppApiController {
 
   @Get('home')
   async getHome() {
-    const [categories, banners, featuredProducts, popularProducts, recentProducts, settings] = await Promise.all([
+    if (this.homeCache && this.homeCache.expiresAt > Date.now()) {
+      return this.homeCache.data;
+    }
+
+    const [categories, banners, featuredProducts, recentProducts, settings] = await Promise.all([
       this.prisma.category.findMany({ orderBy: { createdAt: 'asc' } }),
       this.prisma.banner.findMany({ where: { active: true }, orderBy: { createdAt: 'desc' } }),
       this.prisma.product.findMany({
         where: { status: ListingStatus.APPROVED, featured: true },
-        include: {
-          images: { orderBy: { sortOrder: 'asc' } },
-          category: true,
-          owner: { select: { id: true, name: true, rating: true, kycStatus: true } },
+        select: {
+          id: true,
+          name: true,
+          dailyPrice: true,
+          hourlyPrice: true,
+          weeklyPrice: true,
+          securityDeposit: true,
+          location: true,
+          city: true,
+          rating: true,
+          reviewCount: true,
+          images: { select: { url: true }, orderBy: { sortOrder: 'asc' }, take: 1 },
+          category: { select: { id: true, name: true, slug: true } },
         },
         take: 10,
       }),
       this.prisma.product.findMany({
-        where: { status: ListingStatus.APPROVED, popular: true },
-        include: { images: { orderBy: { sortOrder: 'asc' } }, category: true },
-        take: 10,
-      }),
-      this.prisma.product.findMany({
         where: { status: ListingStatus.APPROVED },
-        include: { images: { orderBy: { sortOrder: 'asc' } }, category: true },
+        select: {
+          id: true,
+          name: true,
+          dailyPrice: true,
+          securityDeposit: true,
+          location: true,
+          city: true,
+          rating: true,
+          images: { select: { url: true }, orderBy: { sortOrder: 'asc' }, take: 1 },
+          category: { select: { id: true, name: true, slug: true } },
+        },
         orderBy: { createdAt: 'desc' },
         take: 8,
       }),
       this.prisma.platformSetting.findUnique({ where: { id: 1 } }),
     ]);
-    return { categories, banners, featuredProducts, popularProducts, recentProducts, settings };
+
+    const payload = {
+      categories,
+      banners,
+      featuredProducts,
+      popularProducts: featuredProducts,
+      recentProducts,
+      settings,
+    };
+    this.homeCache = { data: payload, expiresAt: Date.now() + 30 * 1000 };
+    return payload;
   }
 
   @Get('products')
@@ -386,6 +420,7 @@ export class AppApiController {
   @UseGuards(AppAuthGuard)
   @Post('owner/listings')
   async createListing(@CurrentUser() user: AuthPayload, @Body() body: CreateListingDto) {
+    this.invalidateHomeCache();
     if (!body.ownershipDeclared) {
       throw new BadRequestException('Ownership declaration is required');
     }
@@ -439,6 +474,7 @@ export class AppApiController {
     @Param('id') id: string,
     @Body() body: UpdateListingDto,
   ) {
+    this.invalidateHomeCache();
     const product = await this.prisma.product.findUnique({ where: { id } });
     if (!product || product.ownerId !== user.sub) throw new ForbiddenException('Not listing owner');
 
@@ -488,6 +524,7 @@ export class AppApiController {
     @Param('id') id: string,
     @Body() body: ToggleListingStatusDto,
   ) {
+    this.invalidateHomeCache();
     const product = await this.prisma.product.findUnique({ where: { id } });
     if (!product || product.ownerId !== user.sub) throw new ForbiddenException('Not listing owner');
     if (body.status !== ListingStatus.PAUSED && body.status !== ListingStatus.APPROVED) {
@@ -503,6 +540,7 @@ export class AppApiController {
   @UseGuards(AppAuthGuard)
   @Delete('owner/listings/:id')
   async deleteListing(@CurrentUser() user: AuthPayload, @Param('id') id: string) {
+    this.invalidateHomeCache();
     const product = await this.prisma.product.findUnique({ where: { id } });
     if (!product || product.ownerId !== user.sub) throw new ForbiddenException('Not listing owner');
 
