@@ -1,0 +1,474 @@
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import {
+  BannerPlacement,
+  BookingStatus,
+  DepositStatus,
+  KycStatus,
+  ListingStatus,
+  PaymentStatus,
+  PayoutStatus,
+  ReportStatus,
+  ReportTargetType,
+  UserRole,
+  UserStatus,
+} from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
+import { AdminAuthGuard, AuthPayload, CurrentUser, RequirePermission } from '../common/guards';
+import { paginateResult, parsePagination } from '../common/pagination';
+
+@ApiTags('Admin API')
+@ApiBearerAuth()
+@UseGuards(AdminAuthGuard)
+@Controller('api/v1/admin')
+export class AdminApiController {
+  constructor(private prisma: PrismaService) {}
+
+  private log(adminId: string, action: string, entityType: string, entityId?: string, details?: string) {
+    return this.prisma.adminAuditLog.create({ data: { adminId, action, entityType, entityId, details } });
+  }
+
+  @RequirePermission('dashboard')
+  @Get('dashboard')
+  async getDashboard() {
+    const [
+      totalUsers,
+      activeOwners,
+      totalProducts,
+      pendingProducts,
+      totalBookings,
+      openReports,
+      commissionAgg,
+      heldDepositsAgg,
+    ] = await Promise.all([
+      this.prisma.user.count({ where: { role: UserRole.USER } }),
+      this.prisma.user.count({ where: { role: UserRole.USER, isOwnerEnabled: true } }),
+      this.prisma.product.count(),
+      this.prisma.product.count({ where: { status: ListingStatus.PENDING_APPROVAL } }),
+      this.prisma.booking.count(),
+      this.prisma.reportDispute.count({
+        where: { status: { in: [ReportStatus.OPEN, ReportStatus.UNDER_REVIEW] } },
+      }),
+      this.prisma.payment.aggregate({ _sum: { commissionAmount: true } }),
+      this.prisma.payment.aggregate({
+        where: { depositStatus: DepositStatus.HELD },
+        _sum: { depositAmount: true },
+      }),
+    ]);
+    return {
+      totalUsers,
+      activeOwners,
+      totalProducts,
+      pendingProducts,
+      totalBookings,
+      openReports,
+      platformRevenue: commissionAgg._sum.commissionAmount ?? 0,
+      depositsHeld: heldDepositsAgg._sum.depositAmount ?? 0,
+    };
+  }
+
+  @RequirePermission('users')
+  @Get('users')
+  async getUsers(@Query('q') q?: string, @Query('page') page?: string, @Query('limit') limit?: string) {
+    const where: any = {
+      role: UserRole.USER,
+      ...(q
+        ? {
+            OR: [
+              { name: { contains: q, mode: 'insensitive' } },
+              { phone: { contains: q } },
+              { email: { contains: q, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+    };
+    const p = parsePagination(page, limit);
+    const [items, total] = await Promise.all([
+      this.prisma.user.findMany({
+        where,
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          email: true,
+          location: true,
+          kycStatus: true,
+          status: true,
+          isOwnerEnabled: true,
+          rating: true,
+          reviewCount: true,
+          totalEarnings: true,
+          createdAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+        skip: p.skip,
+        take: p.limit,
+      }),
+      this.prisma.user.count({ where }),
+    ]);
+    return page ? paginateResult(items, total, p) : items;
+  }
+
+  @RequirePermission('users')
+  @Patch('users/:id')
+  async updateUser(
+    @CurrentUser() admin: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: { status?: UserStatus; kycStatus?: KycStatus },
+  ) {
+    const updated = await this.prisma.user.update({ where: { id }, data: body });
+    await this.log(admin.sub, 'UPDATE_USER', 'User', id, JSON.stringify(body));
+    return updated;
+  }
+
+  @RequirePermission('products')
+  @Get('products')
+  async getProducts(
+    @Query('status') status?: ListingStatus,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ) {
+    const where = status ? { status } : undefined;
+    const p = parsePagination(page, limit);
+    const [items, total] = await Promise.all([
+      this.prisma.product.findMany({
+        where,
+        include: { images: true, category: true, owner: { select: { id: true, name: true } } },
+        orderBy: { createdAt: 'desc' },
+        skip: p.skip,
+        take: p.limit,
+      }),
+      this.prisma.product.count({ where }),
+    ]);
+    return page ? paginateResult(items, total, p) : items;
+  }
+
+  @RequirePermission('products')
+  @Patch('products/:id')
+  async moderateProduct(
+    @CurrentUser() admin: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: { status?: ListingStatus; rejectionReason?: string; featured?: boolean },
+  ) {
+    const updated = await this.prisma.product.update({ where: { id }, data: body });
+    await this.log(admin.sub, 'MODERATE_PRODUCT', 'Product', id, JSON.stringify(body));
+    return updated;
+  }
+
+  @RequirePermission('categories')
+  @Get('categories')
+  getCategories() {
+    return this.prisma.category.findMany({
+      include: { _count: { select: { products: true } } },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
+  @RequirePermission('categories')
+  @Post('categories')
+  async createCategory(
+    @CurrentUser() admin: AuthPayload,
+    @Body()
+    body: {
+      name: string;
+      slug: string;
+      description: string;
+      icon?: string;
+      active?: boolean;
+      requiresVerification?: boolean;
+      launchNote?: string;
+    },
+  ) {
+    const created = await this.prisma.category.create({ data: body });
+    await this.log(admin.sub, 'CREATE_CATEGORY', 'Category', created.id, created.name);
+    return created;
+  }
+
+  @RequirePermission('categories')
+  @Patch('categories/:id')
+  updateCategory(
+    @Param('id') id: string,
+    @Body() body: { active?: boolean; launchNote?: string; name?: string },
+  ) {
+    return this.prisma.category.update({ where: { id }, data: body });
+  }
+
+  @RequirePermission('bookings')
+  @Get('bookings')
+  async getBookings(
+    @Query('status') status?: BookingStatus,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ) {
+    const where = status ? { status } : undefined;
+    const p = parsePagination(page, limit);
+    const [items, total] = await Promise.all([
+      this.prisma.booking.findMany({
+        where,
+        include: {
+          product: { select: { id: true, name: true } },
+          renter: { select: { id: true, name: true } },
+          owner: { select: { id: true, name: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip: p.skip,
+        take: p.limit,
+      }),
+      this.prisma.booking.count({ where }),
+    ]);
+    return page ? paginateResult(items, total, p) : items;
+  }
+
+  @RequirePermission('bookings')
+  @Patch('bookings/:id/status')
+  async overrideBookingStatus(
+    @CurrentUser() admin: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: { status: BookingStatus; note?: string },
+  ) {
+    const updated = await this.prisma.booking.update({
+      where: { id },
+      data: {
+        status: body.status,
+        timeline: {
+          create: {
+            status: body.status,
+            note: `[Admin] ${body.note || 'Status override'}`,
+            actorId: admin.sub,
+          },
+        },
+      },
+    });
+    await this.log(admin.sub, 'OVERRIDE_BOOKING', 'Booking', id, body.status);
+    return updated;
+  }
+
+  @RequirePermission('payments')
+  @Get('payments')
+  getPayments() {
+    return this.prisma.payment.findMany({
+      include: { booking: { select: { code: true } }, renter: { select: { id: true, name: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @RequirePermission('payments')
+  @Patch('payments/:id')
+  async updatePayment(
+    @CurrentUser() admin: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: { status: PaymentStatus; depositStatus: DepositStatus },
+  ) {
+    const updated = await this.prisma.payment.update({ where: { id }, data: body });
+    await this.log(admin.sub, 'UPDATE_PAYMENT', 'Payment', id, JSON.stringify(body));
+    return updated;
+  }
+
+  @RequirePermission('payouts')
+  @Get('payouts')
+  getPayouts() {
+    return this.prisma.payout.findMany({
+      include: { owner: { select: { id: true, name: true } }, booking: { select: { code: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @RequirePermission('payouts')
+  @Patch('payouts/:id')
+  async updatePayout(
+    @CurrentUser() admin: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: { status: PayoutStatus },
+  ) {
+    const updated = await this.prisma.payout.update({
+      where: { id },
+      data: { status: body.status, ...(body.status === PayoutStatus.PAID ? { processedAt: new Date() } : {}) },
+    });
+    await this.log(admin.sub, 'UPDATE_PAYOUT', 'Payout', id, body.status);
+    return updated;
+  }
+
+  @RequirePermission('reports')
+  @Get('reports')
+  getReports() {
+    return this.prisma.reportDispute.findMany({
+      include: { reporter: { select: { id: true, name: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @RequirePermission('reports')
+  @Patch('reports/:id')
+  async resolveReport(
+    @CurrentUser() admin: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: { status: ReportStatus; resolutionNote?: string; refundAction?: string },
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.reportDispute.update({ where: { id }, data: body });
+
+      if (updated.targetType === ReportTargetType.BOOKING && body.status === ReportStatus.RESOLVED) {
+        await tx.booking.updateMany({
+          where: { id: updated.targetId },
+          data: { status: BookingStatus.COMPLETED },
+        });
+        await tx.bookingEvent.create({
+          data: {
+            bookingId: updated.targetId,
+            status: 'COMPLETED',
+            note: `[Admin Resolved ${updated.code}] ${body.resolutionNote || 'Resolved'} (${body.refundAction || 'None'})`,
+            actorId: admin.sub,
+          },
+        });
+        if (body.refundAction === 'Full Refund') {
+          await tx.payment.updateMany({
+            where: { bookingId: updated.targetId },
+            data: { status: PaymentStatus.REFUNDED, depositStatus: DepositStatus.REFUNDED },
+          });
+        } else if (body.refundAction === 'Partial Deposit Deduction') {
+          await tx.payment.updateMany({
+            where: { bookingId: updated.targetId },
+            data: { status: PaymentStatus.PARTIAL_REFUND, depositStatus: DepositStatus.DEDUCTED },
+          });
+        } else if (body.refundAction === 'Release Payout') {
+          await tx.payout.updateMany({
+            where: { bookingId: updated.targetId },
+            data: { status: PayoutStatus.PROCESSING },
+          });
+        }
+      }
+
+      await tx.adminAuditLog.create({
+        data: {
+          adminId: admin.sub,
+          action: 'RESOLVE_REPORT',
+          entityType: 'ReportDispute',
+          entityId: id,
+          details: JSON.stringify(body),
+        },
+      });
+      return updated;
+    });
+  }
+
+  @RequirePermission('reviews')
+  @Get('reviews')
+  getReviews() {
+    return this.prisma.review.findMany({
+      include: { product: { select: { name: true } }, reviewer: { select: { name: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @RequirePermission('reviews')
+  @Patch('reviews/:id')
+  updateReviewFlag(@Param('id') id: string, @Body() body: { flagged: boolean }) {
+    return this.prisma.review.update({ where: { id }, data: { flagged: body.flagged } });
+  }
+
+  @RequirePermission('reviews')
+  @Delete('reviews/:id')
+  async deleteReview(@CurrentUser() admin: AuthPayload, @Param('id') id: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const deleted = await tx.review.delete({ where: { id } });
+      const agg = await tx.review.aggregate({
+        where: { productId: deleted.productId },
+        _avg: { rating: true },
+        _count: { rating: true },
+      });
+      await tx.product.update({
+        where: { id: deleted.productId },
+        data: {
+          rating: Number((agg._avg.rating ?? 5).toFixed(1)),
+          reviewCount: agg._count.rating,
+        },
+      });
+      await tx.adminAuditLog.create({
+        data: { adminId: admin.sub, action: 'DELETE_REVIEW', entityType: 'Review', entityId: id },
+      });
+      return { deleted: true, id };
+    });
+  }
+
+  @RequirePermission('banners')
+  @Get('banners')
+  getBanners() {
+    return this.prisma.banner.findMany({ orderBy: { createdAt: 'desc' } });
+  }
+
+  @RequirePermission('banners')
+  @Post('banners')
+  createBanner(
+    @Body()
+    body: {
+      title: string;
+      subtitle: string;
+      ctaLabel: string;
+      placement?: BannerPlacement;
+      imageUrl?: string;
+      active?: boolean;
+    },
+  ) {
+    return this.prisma.banner.create({ data: body });
+  }
+
+  @RequirePermission('banners')
+  @Patch('banners/:id')
+  updateBanner(@Param('id') id: string, @Body() body: { active?: boolean; title?: string }) {
+    return this.prisma.banner.update({ where: { id }, data: body });
+  }
+
+  @RequirePermission('banners')
+  @Delete('banners/:id')
+  deleteBanner(@Param('id') id: string) {
+    return this.prisma.banner.delete({ where: { id } });
+  }
+
+  @RequirePermission('settings')
+  @Get('settings')
+  getSettings() {
+    return this.prisma.platformSetting.findUnique({ where: { id: 1 } });
+  }
+
+  @RequirePermission('settings')
+  @Patch('settings')
+  async updateSettings(@CurrentUser() admin: AuthPayload, @Body() body: Record<string, any>) {
+    const updated = await this.prisma.platformSetting.update({ where: { id: 1 }, data: body });
+    await this.log(admin.sub, 'UPDATE_SETTINGS', 'PlatformSetting', '1', JSON.stringify(body));
+    return updated;
+  }
+
+  @RequirePermission('admins')
+  @Get('admins')
+  getAdmins() {
+    return this.prisma.user.findMany({
+      where: { role: { in: [UserRole.ADMIN, UserRole.SUPER_ADMIN] } },
+      select: { id: true, name: true, email: true, role: true, adminPermissions: true, status: true },
+    });
+  }
+
+  @RequirePermission('admins')
+  @Patch('admins/:id/permissions')
+  async updateAdminPerms(
+    @CurrentUser() admin: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: { permissions: string[] },
+  ) {
+    const updated = await this.prisma.user.update({
+      where: { id },
+      data: { adminPermissions: body.permissions },
+    });
+    await this.log(admin.sub, 'UPDATE_ADMIN_PERMS', 'User', id, JSON.stringify(body.permissions));
+    return updated;
+  }
+
+  @RequirePermission('admins')
+  @Get('audit-logs')
+  getAuditLogs(@Query('limit') limit?: string) {
+    return this.prisma.adminAuditLog.findMany({
+      include: { admin: { select: { id: true, name: true, email: true } } },
+      orderBy: { createdAt: 'desc' },
+      take: Math.min(200, Math.max(10, Number(limit) || 50)),
+    });
+  }
+}

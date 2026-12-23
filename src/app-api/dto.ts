@@ -1,0 +1,441 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import {
+  ArrayMinSize,
+  IsArray,
+  IsBoolean,
+  IsDateString,
+  IsEmail,
+  IsEnum,
+  IsIn,
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Matches,
+  Max,
+  MaxLength,
+  Min,
+  MinLength,
+} from 'class-validator';
+import {
+  ListingStatus,
+  PaymentMethod,
+  PickupMethod,
+  ProductCondition,
+  RentalUnit,
+  ReportPriority,
+  ReportTargetType,
+} from '@prisma/client';
+
+export class RegisterFcmTokenDto {
+  @ApiProperty({ description: 'Firebase Cloud Messaging device registration token' })
+  @IsString()
+  @MinLength(10)
+  token!: string;
+}
+
+export class UpdateProfileDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MinLength(2)
+  @MaxLength(80)
+  name?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsEmail()
+  email?: string;
+
+  @ApiPropertyOptional({ example: '+91 98765 43210' })
+  @IsOptional()
+  @IsString()
+  @Matches(/^[+\d\s-]{10,16}$/, { message: 'Enter a valid mobile number' })
+  phone?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  location?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  isOwnerEnabled?: boolean;
+}
+
+export class CreateAddressDto {
+  @ApiProperty({ example: 'Home' })
+  @IsString()
+  @IsNotEmpty()
+  label!: string;
+
+  @ApiProperty({ example: 'Tower B, Flat 904, Sector 62' })
+  @IsString()
+  @IsNotEmpty()
+  line1!: string;
+
+  @ApiProperty({ example: 'Noida' })
+  @IsString()
+  @IsNotEmpty()
+  city!: string;
+
+  @ApiProperty({ example: '201309' })
+  @IsString()
+  @MinLength(6)
+  @MaxLength(10)
+  pincode!: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  isDefault?: boolean;
+}
+
+export class CreateListingDto {
+  @ApiProperty({ example: 'Canon EOS R50 Mirrorless Camera' })
+  @IsString()
+  @MinLength(3)
+  @MaxLength(120)
+  name!: string;
+
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  categoryId!: string;
+
+  @ApiProperty()
+  @IsString()
+  @MinLength(10)
+  @MaxLength(2000)
+  description!: string;
+
+  @ApiProperty({ type: [String] })
+  @IsArray()
+  @ArrayMinSize(1)
+  @IsString({ each: true })
+  images!: string[];
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  hourlyPrice?: number;
+
+  @ApiProperty({ example: 800 })
+  @IsInt()
+  @Min(50)
+  dailyPrice!: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  weeklyPrice?: number;
+
+  @ApiProperty({ example: 3000 })
+  @IsInt()
+  @Min(0)
+  securityDeposit!: number;
+
+  @ApiProperty({ example: 'Noida Sector 62' })
+  @IsString()
+  @IsNotEmpty()
+  location!: string;
+
+  @ApiPropertyOptional({ example: 'Noida' })
+  @IsOptional()
+  @IsString()
+  city?: string;
+
+  @ApiPropertyOptional({ default: 1 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  minRentalDays?: number;
+
+  @ApiPropertyOptional({ enum: PickupMethod })
+  @IsOptional()
+  @IsEnum(PickupMethod)
+  pickupMethod?: PickupMethod;
+
+  @ApiPropertyOptional({ enum: ProductCondition })
+  @IsOptional()
+  @IsEnum(ProductCondition)
+  condition?: ProductCondition;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(800)
+  instructions?: string;
+
+  @ApiProperty({ example: '2026-12-22' })
+  @IsDateString()
+  availabilityStart!: string;
+
+  @ApiProperty({ example: '2027-06-30' })
+  @IsDateString()
+  availabilityEnd!: string;
+
+  @ApiProperty({ example: true })
+  @IsBoolean()
+  ownershipDeclared!: boolean;
+}
+
+export class UpdateListingDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MinLength(3)
+  @MaxLength(120)
+  name?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  categoryId?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MinLength(10)
+  @MaxLength(2000)
+  description?: string;
+
+  @ApiPropertyOptional({ type: [String] })
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1)
+  @IsString({ each: true })
+  images?: string[];
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  hourlyPrice?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsInt()
+  @Min(50)
+  dailyPrice?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  weeklyPrice?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  securityDeposit?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  location?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  city?: string;
+
+  @ApiPropertyOptional({ enum: PickupMethod })
+  @IsOptional()
+  @IsEnum(PickupMethod)
+  pickupMethod?: PickupMethod;
+
+  @ApiPropertyOptional({ enum: ProductCondition })
+  @IsOptional()
+  @IsEnum(ProductCondition)
+  condition?: ProductCondition;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  instructions?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsDateString()
+  availabilityStart?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsDateString()
+  availabilityEnd?: string;
+}
+
+export class ToggleListingStatusDto {
+  @ApiProperty({ enum: [ListingStatus.PAUSED, ListingStatus.APPROVED] })
+  @IsEnum(ListingStatus)
+  status!: ListingStatus;
+}
+
+export class CreateBookingDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  productId!: string;
+
+  @ApiProperty({ example: '2026-12-26' })
+  @IsDateString()
+  startDate!: string;
+
+  @ApiProperty({ example: '2026-12-28' })
+  @IsDateString()
+  endDate!: string;
+
+  @ApiPropertyOptional({ enum: RentalUnit, default: RentalUnit.DAILY })
+  @IsOptional()
+  @IsEnum(RentalUnit)
+  rentalUnit?: RentalUnit;
+
+  @ApiProperty({ example: 3 })
+  @IsInt()
+  @Min(1)
+  @Max(365)
+  quantity!: number;
+
+  @ApiPropertyOptional({ enum: PickupMethod })
+  @IsOptional()
+  @IsEnum(PickupMethod)
+  pickupMethod?: PickupMethod;
+}
+
+export class OwnerRespondBookingDto {
+  @ApiProperty({ enum: ['accept', 'reject'] })
+  @IsIn(['accept', 'reject'])
+  decision!: 'accept' | 'reject';
+}
+
+export class PayBookingDto {
+  @ApiProperty({ enum: PaymentMethod })
+  @IsEnum(PaymentMethod)
+  method!: PaymentMethod;
+}
+
+export class VerifyOtpActionDto {
+  @ApiProperty({ example: '4829' })
+  @IsString()
+  @MinLength(4)
+  @MaxLength(6)
+  otp!: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  photoUrl?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  notes?: string;
+}
+
+export class CancelBookingDto {
+  @ApiProperty({ example: 'Schedule changed' })
+  @IsString()
+  @MinLength(3)
+  @MaxLength(400)
+  reason!: string;
+}
+
+export class CreateConversationDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  productId!: string;
+
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  ownerId!: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  bookingId?: string;
+}
+
+export class SendMessageDto {
+  @ApiProperty()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(2000)
+  text!: string;
+}
+
+export class CreateReviewDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  bookingId!: string;
+
+  @ApiProperty({ minimum: 1, maximum: 5 })
+  @IsInt()
+  @Min(1)
+  @Max(5)
+  rating!: number;
+
+  @ApiProperty()
+  @IsString()
+  @MinLength(3)
+  @MaxLength(1000)
+  comment!: string;
+}
+
+export class CreateReportDto {
+  @ApiProperty({ enum: ReportTargetType })
+  @IsEnum(ReportTargetType)
+  targetType!: ReportTargetType;
+
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  targetId!: string;
+
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  targetLabel!: string;
+
+  @ApiProperty()
+  @IsString()
+  @MinLength(3)
+  @MaxLength(200)
+  reason!: string;
+
+  @ApiProperty()
+  @IsString()
+  @MinLength(3)
+  @MaxLength(2000)
+  description!: string;
+
+  @ApiPropertyOptional({ enum: ReportPriority })
+  @IsOptional()
+  @IsEnum(ReportPriority)
+  priority?: ReportPriority;
+}
+
+export class PresignUploadDto {
+  @ApiProperty({ example: 'camera-front.jpg' })
+  @IsString()
+  @IsNotEmpty()
+  fileName!: string;
+
+  @ApiProperty({ example: 'image/jpeg' })
+  @IsIn(['image/jpeg', 'image/png', 'image/webp'])
+  contentType!: string;
+
+  @ApiPropertyOptional({ enum: ['products', 'handovers', 'returns', 'avatars'], default: 'products' })
+  @IsOptional()
+  @IsIn(['products', 'handovers', 'returns', 'avatars'])
+  folder?: 'products' | 'handovers' | 'returns' | 'avatars';
+}

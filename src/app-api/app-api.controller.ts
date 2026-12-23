@@ -1,0 +1,1250 @@
+import {
+  BadRequestException,
+  Body,
+  ConflictException,
+  Controller,
+  Delete,
+  ForbiddenException,
+  Get,
+  NotFoundException,
+  Param,
+  Patch,
+  Post,
+  Query,
+  ServiceUnavailableException,
+  UseGuards,
+} from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  BookingStatus,
+  DepositStatus,
+  ListingStatus,
+  NotificationType,
+  PaymentStatus,
+  PayoutStatus,
+  PickupMethod,
+  ProductCondition,
+  RentalUnit,
+  ReportTargetType,
+} from '@prisma/client';
+import { createHash, randomBytes } from 'crypto';
+import { PrismaService } from '../prisma/prisma.service';
+import { normalizePhone } from '../auth/auth.module';
+import { AppAuthGuard, AuthPayload, CurrentUser } from '../common/guards';
+import { PushNotificationService } from '../notifications/push.service';
+import { ChatGateway } from '../chat/chat.gateway';
+import {
+  CancelBookingDto,
+  CreateAddressDto,
+  CreateBookingDto,
+  CreateConversationDto,
+  CreateListingDto,
+  CreateReportDto,
+  CreateReviewDto,
+  OwnerRespondBookingDto,
+  PayBookingDto,
+  PresignUploadDto,
+  RegisterFcmTokenDto,
+  SendMessageDto,
+  ToggleListingStatusDto,
+  UpdateListingDto,
+  UpdateProfileDto,
+  VerifyOtpActionDto,
+} from './dto';
+
+function otp4() {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
+const ACTIVE_BOOKING_STATUSES: BookingStatus[] = [
+  BookingStatus.ACCEPTED,
+  BookingStatus.PAYMENT_PENDING,
+  BookingStatus.CONFIRMED,
+  BookingStatus.ACTIVE,
+  BookingStatus.RETURN_PENDING,
+];
+
+@ApiTags('App API')
+@Controller('api/v1')
+export class AppApiController {
+  constructor(
+    private prisma: PrismaService,
+    private push: PushNotificationService,
+    private chatGateway: ChatGateway,
+  ) {}
+
+  // ---- HEALTH & READINESS ----
+
+  @ApiOperation({ summary: 'Service & database health probe' })
+  @Get('health')
+  async getHealth() {
+    let db = 'disconnected';
+    try {
+      await this.prisma.$queryRaw`SELECT 1`;
+      db = 'connected';
+    } catch {
+      db = 'disconnected';
+    }
+    return { status: 'ok', service: 'usrexo-backend', database: db, timestamp: new Date().toISOString() };
+  }
+
+  // ---- PUBLIC DISCOVERY ----
+
+  @Get('home')
+  async getHome() {
+    const [categories, banners, featuredProducts, popularProducts, recentProducts, settings] = await Promise.all([
+      this.prisma.category.findMany({ orderBy: { createdAt: 'asc' } }),
+      this.prisma.banner.findMany({ where: { active: true }, orderBy: { createdAt: 'desc' } }),
+      this.prisma.product.findMany({
+        where: { status: ListingStatus.APPROVED, featured: true },
+        include: {
+          images: { orderBy: { sortOrder: 'asc' } },
+          category: true,
+          owner: { select: { id: true, name: true, rating: true, kycStatus: true } },
+        },
+        take: 10,
+      }),
+      this.prisma.product.findMany({
+        where: { status: ListingStatus.APPROVED, popular: true },
+        include: { images: { orderBy: { sortOrder: 'asc' } }, category: true },
+        take: 10,
+      }),
+      this.prisma.product.findMany({
+        where: { status: ListingStatus.APPROVED },
+        include: { images: { orderBy: { sortOrder: 'asc' } }, category: true },
+        orderBy: { createdAt: 'desc' },
+        take: 8,
+      }),
+      this.prisma.platformSetting.findUnique({ where: { id: 1 } }),
+    ]);
+    return { categories, banners, featuredProducts, popularProducts, recentProducts, settings };
+  }
+
+  @Get('products')
+  async searchProducts(
+    @Query('q') q?: string,
+    @Query('categoryId') categoryId?: string,
+    @Query('city') city?: string,
+    @Query('maxPrice') maxPrice?: string,
+    @Query('sort') sort?: 'popular' | 'price_low' | 'price_high',
+  ) {
+    const where: any = { status: ListingStatus.APPROVED };
+    if (categoryId && categoryId !== 'all') where.categoryId = categoryId;
+    if (city && city !== 'All') where.city = { contains: city, mode: 'insensitive' };
+    if (maxPrice) where.dailyPrice = { lte: Number(maxPrice) };
+    if (q?.trim()) {
+      const term = q.trim();
+      where.OR = [
+        { name: { contains: term, mode: 'insensitive' } },
+        { description: { contains: term, mode: 'insensitive' } },
+        { location: { contains: term, mode: 'insensitive' } },
+      ];
+    }
+
+    const orderBy: any =
+      sort === 'price_low'
+        ? { dailyPrice: 'asc' }
+        : sort === 'price_high'
+        ? { dailyPrice: 'desc' }
+        : { bookingCount: 'desc' };
+
+    return this.prisma.product.findMany({
+      where,
+      orderBy,
+      include: {
+        images: { orderBy: { sortOrder: 'asc' } },
+        category: true,
+        owner: { select: { id: true, name: true, rating: true, kycStatus: true } },
+      },
+    });
+  }
+
+  @Get('products/:id')
+  async getProduct(@Param('id') id: string) {
+    const product = await this.prisma.product.findUnique({
+      where: { id },
+      include: {
+        images: { orderBy: { sortOrder: 'asc' } },
+        category: true,
+        blockedDates: true,
+        owner: {
+          select: {
+            id: true,
+            name: true,
+            avatarUrl: true,
+            rating: true,
+            reviewCount: true,
+            kycStatus: true,
+            verifiedMobile: true,
+          },
+        },
+        reviews: {
+          include: { reviewer: { select: { id: true, name: true } } },
+          orderBy: { createdAt: 'desc' },
+        },
+        bookings: {
+          where: { status: { in: ACTIVE_BOOKING_STATUSES } },
+          select: { startDate: true, endDate: true, status: true },
+        },
+      },
+    });
+    if (!product) throw new NotFoundException('Product not found');
+    return product;
+  }
+
+  // ---- PRESIGNED MEDIA UPLOAD ----
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @ApiOperation({ summary: 'Generate signed Cloudinary direct upload parameters' })
+  @Post('uploads/presign')
+  presignUpload(@CurrentUser() user: AuthPayload, @Body() dto: PresignUploadDto) {
+    let cloudName = process.env.CLOUDINARY_CLOUD_NAME?.trim() || '';
+    let apiKey = process.env.CLOUDINARY_API_KEY?.trim() || '';
+    let apiSecret = process.env.CLOUDINARY_API_SECRET?.trim() || '';
+
+    // Also accept single CLOUDINARY_URL=cloudinary://<api_key>:<api_secret>@<cloud_name>
+    if ((!cloudName || !apiKey || !apiSecret) && process.env.CLOUDINARY_URL?.trim()) {
+      try {
+        const parsed = new URL(process.env.CLOUDINARY_URL.trim());
+        cloudName = cloudName || parsed.hostname;
+        apiKey = apiKey || decodeURIComponent(parsed.username);
+        apiSecret = apiSecret || decodeURIComponent(parsed.password);
+      } catch {
+        throw new BadRequestException('Invalid CLOUDINARY_URL format in server configuration.');
+      }
+    }
+
+    if (!cloudName || !apiKey || !apiSecret) {
+      throw new ServiceUnavailableException(
+        'Cloudinary is not configured yet. Set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in Usrexo-Backend/.env.',
+      );
+    }
+
+    const safeFolder = (dto.folder ?? 'products').replace(/[^a-zA-Z0-9_-]/g, '') || 'products';
+    const ext = dto.fileName.split('.').pop()?.toLowerCase().replace(/[^a-z0-9]/g, '') || 'jpg';
+    const timestamp = Math.floor(Date.now() / 1000);
+    const folder = `usrexo/${safeFolder}/${user.sub}`;
+    const publicId = `${Date.now()}-${randomBytes(6).toString('hex')}`;
+
+    // Cloudinary requires signed parameters sorted alphabetically, concatenated with apiSecret, SHA-1 hashed
+    const paramsToSign = `folder=${folder}&public_id=${publicId}&timestamp=${timestamp}`;
+    const signature = createHash('sha1').update(`${paramsToSign}${apiSecret}`).digest('hex');
+
+    return {
+      provider: 'cloudinary',
+      cloudName,
+      apiKey,
+      timestamp,
+      signature,
+      folder,
+      publicId,
+      contentType: dto.contentType,
+      uploadUrl: `https://api.cloudinary.com/v1_1/${cloudName}/image/upload`,
+      publicUrl: `https://res.cloudinary.com/${cloudName}/image/upload/${folder}/${publicId}.${ext}`,
+      expiresInSeconds: 3600,
+    };
+  }
+
+  // ---- PROFILE & ADDRESSES ----
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Get('me')
+  getMe(@CurrentUser() user: AuthPayload) {
+    return this.prisma.user.findUnique({
+      where: { id: user.sub },
+      select: {
+        id: true,
+        phone: true,
+        email: true,
+        name: true,
+        avatarUrl: true,
+        location: true,
+        verifiedMobile: true,
+        basicVerified: true,
+        kycStatus: true,
+        isOwnerEnabled: true,
+        role: true,
+        status: true,
+        rating: true,
+        reviewCount: true,
+        totalEarnings: true,
+        createdAt: true,
+        addresses: { orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] },
+      },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Patch('me')
+  async updateMe(@CurrentUser() user: AuthPayload, @Body() body: UpdateProfileDto) {
+    const normalizedPhone = body.phone ? normalizePhone(body.phone) : undefined;
+    try {
+      return await this.prisma.user.update({
+        where: { id: user.sub },
+        data: {
+          ...(body.name ? { name: body.name.trim() } : {}),
+          ...(body.email !== undefined ? { email: body.email?.trim().toLowerCase() } : {}),
+          ...(normalizedPhone ? { phone: normalizedPhone } : {}),
+          ...(body.location ? { location: body.location.trim() } : {}),
+          ...(body.isOwnerEnabled !== undefined ? { isOwnerEnabled: body.isOwnerEnabled } : {}),
+          basicVerified: true,
+        },
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          email: true,
+          avatarUrl: true,
+          location: true,
+          verifiedMobile: true,
+          isOwnerEnabled: true,
+          basicVerified: true,
+          kycStatus: true,
+        },
+      });
+    } catch (e: any) {
+      if (e?.code === 'P2002') {
+        throw new ConflictException('That email or mobile number is already linked to another account.');
+      }
+      throw e;
+    }
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @ApiOperation({ summary: 'Register device FCM token for push notifications' })
+  @Post('me/fcm-token')
+  async registerFcmToken(@CurrentUser() user: AuthPayload, @Body() dto: RegisterFcmTokenDto) {
+    const token = dto.token.trim();
+    const existing = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      select: { fcmTokens: true },
+    });
+    const current = existing?.fcmTokens ?? [];
+    if (!current.includes(token)) {
+      await this.prisma.user.update({
+        where: { id: user.sub },
+        data: { fcmTokens: [...current, token].slice(-10) },
+      });
+    }
+    return { registered: true };
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @ApiOperation({ summary: 'Remove device FCM token on logout' })
+  @Delete('me/fcm-token')
+  async removeFcmToken(@CurrentUser() user: AuthPayload, @Body() dto: RegisterFcmTokenDto) {
+    const token = dto.token.trim();
+    const existing = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      select: { fcmTokens: true },
+    });
+    await this.prisma.user.update({
+      where: { id: user.sub },
+      data: { fcmTokens: (existing?.fcmTokens ?? []).filter((t) => t !== token) },
+    });
+    return { removed: true };
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('me/addresses')
+  async addAddress(@CurrentUser() user: AuthPayload, @Body() body: CreateAddressDto) {
+    return this.prisma.$transaction(async (tx) => {
+      if (body.isDefault) {
+        await tx.address.updateMany({ where: { userId: user.sub }, data: { isDefault: false } });
+      }
+      return tx.address.create({ data: { ...body, userId: user.sub } });
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Delete('me/addresses/:id')
+  removeAddress(@CurrentUser() user: AuthPayload, @Param('id') id: string) {
+    return this.prisma.address.deleteMany({ where: { id, userId: user.sub } });
+  }
+
+  // ---- OWNER LISTINGS CRUD ----
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Get('owner/listings')
+  getMyListings(@CurrentUser() user: AuthPayload) {
+    return this.prisma.product.findMany({
+      where: { ownerId: user.sub },
+      include: { images: { orderBy: { sortOrder: 'asc' } }, category: true },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('owner/listings')
+  async createListing(@CurrentUser() user: AuthPayload, @Body() body: CreateListingDto) {
+    if (!body.ownershipDeclared) {
+      throw new BadRequestException('Ownership declaration is required');
+    }
+    const category = await this.prisma.category.findUnique({ where: { id: body.categoryId } });
+    if (!category) throw new NotFoundException('Category not found');
+
+    const start = new Date(body.availabilityStart);
+    const end = new Date(body.availabilityEnd);
+    if (end < start) throw new BadRequestException('Availability end date must follow start date');
+
+    const settings = await this.prisma.platformSetting.findUnique({ where: { id: 1 } });
+    const status =
+      settings?.autoApproveListings && !category.requiresVerification
+        ? ListingStatus.APPROVED
+        : ListingStatus.PENDING_APPROVAL;
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: user.sub }, data: { isOwnerEnabled: true } });
+      return tx.product.create({
+        data: {
+          ownerId: user.sub,
+          categoryId: body.categoryId,
+          name: body.name.trim(),
+          description: body.description.trim(),
+          hourlyPrice: body.hourlyPrice,
+          dailyPrice: body.dailyPrice,
+          weeklyPrice: body.weeklyPrice,
+          securityDeposit: body.securityDeposit,
+          location: body.location.trim(),
+          city: body.city?.trim() || body.location.split(',')[0].trim(),
+          minRentalDays: body.minRentalDays ?? 1,
+          pickupMethod: body.pickupMethod ?? PickupMethod.OWNER_PICKUP,
+          condition: body.condition ?? ProductCondition.LIKE_NEW,
+          instructions: body.instructions?.trim() ?? '',
+          ownershipDeclared: true,
+          availabilityStart: start,
+          availabilityEnd: end,
+          status,
+          images: { create: body.images.map((url, sortOrder) => ({ url, sortOrder })) },
+        },
+        include: { images: { orderBy: { sortOrder: 'asc' } }, category: true },
+      });
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Patch('owner/listings/:id')
+  async updateListing(
+    @CurrentUser() user: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: UpdateListingDto,
+  ) {
+    const product = await this.prisma.product.findUnique({ where: { id } });
+    if (!product || product.ownerId !== user.sub) throw new ForbiddenException('Not listing owner');
+
+    const settings = await this.prisma.platformSetting.findUnique({ where: { id: 1 } });
+    const criticalChanged = Boolean(body.name || body.description || body.categoryId || body.images);
+    const nextStatus =
+      criticalChanged && !settings?.autoApproveListings && product.status === ListingStatus.APPROVED
+        ? ListingStatus.PENDING_APPROVAL
+        : product.status;
+
+    return this.prisma.$transaction(async (tx) => {
+      if (body.images) {
+        await tx.productImage.deleteMany({ where: { productId: id } });
+      }
+      return tx.product.update({
+        where: { id },
+        data: {
+          ...(body.name ? { name: body.name.trim() } : {}),
+          ...(body.categoryId ? { categoryId: body.categoryId } : {}),
+          ...(body.description ? { description: body.description.trim() } : {}),
+          ...(body.hourlyPrice !== undefined ? { hourlyPrice: body.hourlyPrice } : {}),
+          ...(body.dailyPrice !== undefined ? { dailyPrice: body.dailyPrice } : {}),
+          ...(body.weeklyPrice !== undefined ? { weeklyPrice: body.weeklyPrice } : {}),
+          ...(body.securityDeposit !== undefined ? { securityDeposit: body.securityDeposit } : {}),
+          ...(body.location ? { location: body.location.trim() } : {}),
+          ...(body.city ? { city: body.city.trim() } : {}),
+          ...(body.pickupMethod ? { pickupMethod: body.pickupMethod } : {}),
+          ...(body.condition ? { condition: body.condition } : {}),
+          ...(body.instructions !== undefined ? { instructions: body.instructions.trim() } : {}),
+          ...(body.availabilityStart ? { availabilityStart: new Date(body.availabilityStart) } : {}),
+          ...(body.availabilityEnd ? { availabilityEnd: new Date(body.availabilityEnd) } : {}),
+          status: nextStatus,
+          ...(body.images
+            ? { images: { create: body.images.map((url, sortOrder) => ({ url, sortOrder })) } }
+            : {}),
+        },
+        include: { images: { orderBy: { sortOrder: 'asc' } }, category: true },
+      });
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Patch('owner/listings/:id/status')
+  async toggleListingStatus(
+    @CurrentUser() user: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: ToggleListingStatusDto,
+  ) {
+    const product = await this.prisma.product.findUnique({ where: { id } });
+    if (!product || product.ownerId !== user.sub) throw new ForbiddenException('Not listing owner');
+    if (body.status !== ListingStatus.PAUSED && body.status !== ListingStatus.APPROVED) {
+      throw new BadRequestException('Owners can only pause or resume listings');
+    }
+    if (product.status === ListingStatus.SUSPENDED || product.status === ListingStatus.REJECTED) {
+      throw new ForbiddenException('Suspended or rejected listings must be reviewed by Admin');
+    }
+    return this.prisma.product.update({ where: { id }, data: { status: body.status } });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Delete('owner/listings/:id')
+  async deleteListing(@CurrentUser() user: AuthPayload, @Param('id') id: string) {
+    const product = await this.prisma.product.findUnique({ where: { id } });
+    if (!product || product.ownerId !== user.sub) throw new ForbiddenException('Not listing owner');
+
+    const activeCount = await this.prisma.booking.count({
+      where: {
+        productId: id,
+        status: { in: [BookingStatus.PENDING, ...ACTIVE_BOOKING_STATUSES, BookingStatus.DISPUTED] },
+      },
+    });
+    if (activeCount > 0) {
+      throw new ConflictException('Cannot delete a listing with active or pending bookings. Pause it instead.');
+    }
+    await this.prisma.product.delete({ where: { id } });
+    return { deleted: true, id };
+  }
+
+  // ---- BOOKING LIFECYCLE (TRANSACTIONAL + OVERLAP SAFE) ----
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('bookings')
+  async createBooking(@CurrentUser() user: AuthPayload, @Body() body: CreateBookingDto) {
+    const start = new Date(body.startDate);
+    const end = new Date(body.endDate);
+    if (end < start) throw new BadRequestException('End date must be on or after start date');
+
+    return this.prisma.$transaction(async (tx) => {
+      const product = await tx.product.findUnique({ where: { id: body.productId } });
+      if (!product || product.status !== ListingStatus.APPROVED) {
+        throw new NotFoundException('Product not available for booking');
+      }
+      if (product.ownerId === user.sub) {
+        throw new BadRequestException('You cannot book your own listing');
+      }
+
+      const blocked = await tx.productAvailability.findFirst({
+        where: { productId: product.id, date: { gte: start, lte: end } },
+      });
+      if (blocked) {
+        throw new BadRequestException('Selected dates include owner-blocked dates');
+      }
+
+      const overlap = await tx.booking.findFirst({
+        where: {
+          productId: product.id,
+          status: { in: ACTIVE_BOOKING_STATUSES },
+          startDate: { lte: end },
+          endDate: { gte: start },
+        },
+      });
+      if (overlap) throw new BadRequestException('Selected dates overlap an existing booking');
+
+      const settings = await tx.platformSetting.findUnique({ where: { id: 1 } });
+      const unit = body.rentalUnit ?? RentalUnit.DAILY;
+      const rate =
+        unit === RentalUnit.HOURLY
+          ? product.hourlyPrice ?? Math.round(product.dailyPrice / 6)
+          : unit === RentalUnit.WEEKLY
+          ? product.weeklyPrice ?? product.dailyPrice * 6
+          : product.dailyPrice;
+      const rentalSubtotal = rate * Math.max(1, body.quantity);
+      const commissionRate = settings?.commissionPercent ?? 10;
+      const platformCommission = Math.round((rentalSubtotal * commissionRate) / 100);
+      const paymentFee = Math.round((rentalSubtotal * (settings?.paymentFeePercent ?? 2)) / 100);
+      const ownerEarnings = rentalSubtotal - platformCommission;
+      const totalPayable = rentalSubtotal + product.securityDeposit;
+
+      const booking = await tx.booking.create({
+        data: {
+          code: 'USX-' + Math.floor(2500 + Math.random() * 6999),
+          productId: product.id,
+          renterId: user.sub,
+          ownerId: product.ownerId,
+          startDate: start,
+          endDate: end,
+          rentalUnit: unit,
+          quantity: Math.max(1, body.quantity),
+          pickupMethod: body.pickupMethod ?? PickupMethod.OWNER_PICKUP,
+          ratePerUnit: rate,
+          rentalSubtotal,
+          commissionRate,
+          platformCommission,
+          paymentFee,
+          ownerEarnings,
+          securityDeposit: product.securityDeposit,
+          totalPayable,
+          status: BookingStatus.PENDING,
+          handoverOtp: otp4(),
+          returnOtp: otp4(),
+          respondBy: new Date(Date.now() + 12 * 3600 * 1000),
+          timeline: {
+            create: { status: 'PENDING', note: 'Booking request submitted', actorId: user.sub },
+          },
+        },
+        include: { timeline: true },
+      });
+
+      await tx.notification.create({
+        data: {
+          userId: product.ownerId,
+          title: 'New booking request',
+          message: `You have a new booking request ${booking.code} for ${product.name}.`,
+          type: NotificationType.BOOKING,
+          bookingId: booking.id,
+        },
+      });
+
+      return booking;
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Get('bookings')
+  listMyBookings(@CurrentUser() user: AuthPayload, @Query('as') role?: 'renter' | 'owner') {
+    const where = role === 'owner' ? { ownerId: user.sub } : { renterId: user.sub };
+    return this.prisma.booking.findMany({
+      where,
+      include: {
+        product: { include: { images: { orderBy: { sortOrder: 'asc' } } } },
+        renter: { select: { id: true, name: true, phone: true } },
+        owner: { select: { id: true, name: true, phone: true } },
+        timeline: { orderBy: { createdAt: 'asc' } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Get('bookings/:id')
+  async getBookingDetail(@CurrentUser() user: AuthPayload, @Param('id') id: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id },
+      include: {
+        product: { include: { images: { orderBy: { sortOrder: 'asc' } }, category: true } },
+        renter: { select: { id: true, name: true, phone: true, rating: true } },
+        owner: { select: { id: true, name: true, phone: true, rating: true } },
+        payment: true,
+        payout: true,
+        reviews: true,
+        timeline: { orderBy: { createdAt: 'asc' } },
+      },
+    });
+    if (!booking) throw new NotFoundException('Booking not found');
+    if (booking.renterId !== user.sub && booking.ownerId !== user.sub) {
+      throw new ForbiddenException('You do not have access to this booking');
+    }
+    return booking;
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('bookings/:id/owner-respond')
+  async ownerRespond(
+    @CurrentUser() user: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: OwnerRespondBookingDto,
+  ) {
+    const booking = await this.prisma.booking.findUnique({ where: { id } });
+    if (!booking || booking.ownerId !== user.sub) {
+      throw new ForbiddenException('Only the product owner can confirm or reject');
+    }
+    if (booking.status !== BookingStatus.PENDING) {
+      throw new BadRequestException('Booking is not pending');
+    }
+
+    const nextStatus =
+      body.decision === 'accept' ? BookingStatus.PAYMENT_PENDING : BookingStatus.REJECTED;
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.booking.update({
+        where: { id },
+        data: {
+          status: nextStatus,
+          paymentDueBy: body.decision === 'accept' ? new Date(Date.now() + 24 * 3600 * 1000) : null,
+          timeline: {
+            create:
+              body.decision === 'accept'
+                ? [
+                    { status: 'ACCEPTED', note: 'Owner accepted booking request', actorId: user.sub },
+                    {
+                      status: 'PAYMENT_PENDING',
+                      note: `Awaiting payment of ₹${booking.totalPayable}`,
+                      actorId: user.sub,
+                    },
+                  ]
+                : [{ status: 'REJECTED', note: 'Owner declined booking request', actorId: user.sub }],
+          },
+        },
+        include: { timeline: true },
+      });
+
+      await tx.notification.create({
+        data: {
+          userId: booking.renterId,
+          title: body.decision === 'accept' ? 'Booking accepted! Pay to confirm' : 'Booking declined',
+          message:
+            body.decision === 'accept'
+              ? `Booking ${booking.code} was accepted. Complete payment within 24 hrs to unlock Handover OTP.`
+              : `Booking ${booking.code} was declined by the owner.`,
+          type: NotificationType.BOOKING,
+          bookingId: booking.id,
+        },
+      });
+      await this.push.sendToUser(
+        booking.renterId,
+        body.decision === 'accept' ? 'Booking accepted!' : 'Booking declined',
+        `Update for booking ${booking.code}`,
+        { bookingId: booking.id },
+      );
+      return updated;
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('bookings/:id/pay')
+  async payBooking(
+    @CurrentUser() user: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: PayBookingDto,
+  ) {
+    const booking = await this.prisma.booking.findUnique({ where: { id } });
+    if (!booking || booking.renterId !== user.sub) throw new ForbiddenException('Not the renter');
+    if (booking.status !== BookingStatus.PAYMENT_PENDING && booking.status !== BookingStatus.ACCEPTED) {
+      throw new BadRequestException('Booking is not awaiting payment');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const ref = 'RZP_' + randomBytes(6).toString('hex').toUpperCase();
+      await tx.payment.create({
+        data: {
+          bookingId: booking.id,
+          renterId: user.sub,
+          rentalAmount: booking.rentalSubtotal,
+          commissionAmount: booking.platformCommission,
+          depositAmount: booking.securityDeposit,
+          paymentFee: booking.paymentFee,
+          totalAmount: booking.totalPayable,
+          method: body.method,
+          status: PaymentStatus.DEPOSIT_HELD,
+          depositStatus: DepositStatus.HELD,
+          gatewayRef: ref,
+        },
+      });
+      await tx.payout.create({
+        data: {
+          ownerId: booking.ownerId,
+          bookingId: booking.id,
+          grossRental: booking.rentalSubtotal,
+          commissionDeducted: booking.platformCommission,
+          netPayout: booking.ownerEarnings,
+          status: PayoutStatus.PENDING,
+        },
+      });
+      await tx.product.update({
+        where: { id: booking.productId },
+        data: { bookingCount: { increment: 1 } },
+      });
+      await tx.notification.create({
+        data: {
+          userId: booking.ownerId,
+          title: 'Booking confirmed & paid',
+          message: `Renter paid for ${booking.code}. Verify Handover OTP at pickup.`,
+          type: NotificationType.PAYMENT,
+          bookingId: booking.id,
+        },
+      });
+      return tx.booking.update({
+        where: { id },
+        data: {
+          status: BookingStatus.CONFIRMED,
+          timeline: {
+            create: {
+              status: 'CONFIRMED',
+              note: `Paid via ${body.method} (${ref}). Handover OTP active.`,
+              actorId: user.sub,
+            },
+          },
+        },
+        include: { timeline: true, payment: true },
+      });
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('bookings/:id/handover')
+  async confirmHandover(
+    @CurrentUser() user: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: VerifyOtpActionDto,
+  ) {
+    const booking = await this.prisma.booking.findUnique({ where: { id } });
+    if (!booking || booking.ownerId !== user.sub) {
+      throw new ForbiddenException('Only owner verifies handover');
+    }
+    if (booking.status !== BookingStatus.CONFIRMED) {
+      throw new BadRequestException('Handover can only be verified on Confirmed bookings');
+    }
+    const settings = await this.prisma.platformSetting.findUnique({ where: { id: 1 } });
+    if ((settings?.requireHandoverOtp ?? true) && booking.handoverOtp !== body.otp.trim()) {
+      throw new BadRequestException('Invalid Handover OTP');
+    }
+
+    return this.prisma.booking.update({
+      where: { id },
+      data: {
+        status: BookingStatus.ACTIVE,
+        handoverPhotoUrl: body.photoUrl,
+        handoverNotes: body.notes,
+        timeline: {
+          create: { status: 'ACTIVE', note: 'Handover verified via OTP', actorId: user.sub },
+        },
+      },
+      include: { timeline: true },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('bookings/:id/return-initiate')
+  async initiateReturn(@CurrentUser() user: AuthPayload, @Param('id') id: string) {
+    const booking = await this.prisma.booking.findUnique({ where: { id } });
+    if (!booking || booking.renterId !== user.sub) {
+      throw new ForbiddenException('Only renter initiates return');
+    }
+    if (booking.status !== BookingStatus.ACTIVE) {
+      throw new BadRequestException('Only active rentals can initiate return');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.notification.create({
+        data: {
+          userId: booking.ownerId,
+          title: 'Return ready for inspection',
+          message: `Renter initiated return for ${booking.code}. Verify Return OTP to complete.`,
+          type: NotificationType.BOOKING,
+          bookingId: booking.id,
+        },
+      });
+      return tx.booking.update({
+        where: { id },
+        data: {
+          status: BookingStatus.RETURN_PENDING,
+          timeline: {
+            create: { status: 'RETURN_PENDING', note: 'Renter initiated return', actorId: user.sub },
+          },
+        },
+        include: { timeline: true },
+      });
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('bookings/:id/return-confirm')
+  async confirmReturn(
+    @CurrentUser() user: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: VerifyOtpActionDto,
+  ) {
+    const booking = await this.prisma.booking.findUnique({ where: { id } });
+    if (!booking || booking.ownerId !== user.sub) {
+      throw new ForbiddenException('Only owner confirms return');
+    }
+    if (booking.status !== BookingStatus.RETURN_PENDING) {
+      throw new BadRequestException('Booking must be in Return Pending state');
+    }
+    const settings = await this.prisma.platformSetting.findUnique({ where: { id: 1 } });
+    if ((settings?.requireReturnOtp ?? true) && booking.returnOtp !== body.otp.trim()) {
+      throw new BadRequestException('Invalid Return OTP');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.payment.updateMany({
+        where: { bookingId: id },
+        data: { status: PaymentStatus.DEPOSIT_REFUNDED, depositStatus: DepositStatus.REFUNDED },
+      });
+      await tx.user.update({
+        where: { id: booking.ownerId },
+        data: { totalEarnings: { increment: booking.ownerEarnings } },
+      });
+      await tx.notification.create({
+        data: {
+          userId: booking.renterId,
+          title: 'Rental completed & deposit refunded',
+          message: `Booking ${booking.code} is complete! Your ₹${booking.securityDeposit} deposit is marked refunded.`,
+          type: NotificationType.PAYMENT,
+          bookingId: booking.id,
+        },
+      });
+      return tx.booking.update({
+        where: { id },
+        data: {
+          status: BookingStatus.COMPLETED,
+          returnPhotoUrl: body.photoUrl,
+          returnNotes: body.notes,
+          timeline: {
+            create: {
+              status: 'COMPLETED',
+              note: 'Return verified. Security deposit refunded.',
+              actorId: user.sub,
+            },
+          },
+        },
+        include: { timeline: true },
+      });
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('bookings/:id/cancel')
+  async cancelBooking(
+    @CurrentUser() user: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: CancelBookingDto,
+  ) {
+    const booking = await this.prisma.booking.findUnique({ where: { id } });
+    if (!booking) throw new NotFoundException('Booking not found');
+    if (booking.renterId !== user.sub && booking.ownerId !== user.sub) {
+      throw new ForbiddenException('Not authorized to cancel this booking');
+    }
+    const cancellable: BookingStatus[] = [
+      BookingStatus.PENDING,
+      BookingStatus.ACCEPTED,
+      BookingStatus.PAYMENT_PENDING,
+      BookingStatus.CONFIRMED,
+    ];
+    if (!cancellable.includes(booking.status)) {
+      throw new BadRequestException('Active or completed bookings cannot be cancelled directly');
+    }
+
+    const actor = await this.prisma.user.findUnique({ where: { id: user.sub }, select: { name: true } });
+    const settings = await this.prisma.platformSetting.findUnique({ where: { id: 1 } });
+    const hoursUntilStart = (booking.startDate.getTime() - Date.now()) / 3600000;
+    const isFreeCancel = hoursUntilStart >= (settings?.freeCancellationHours ?? 24);
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.payment.updateMany({
+        where: { bookingId: id },
+        data: {
+          status: isFreeCancel ? PaymentStatus.REFUNDED : PaymentStatus.PARTIAL_REFUND,
+          depositStatus: DepositStatus.REFUNDED,
+        },
+      });
+      await tx.payout.updateMany({
+        where: { bookingId: id },
+        data: { status: PayoutStatus.ON_HOLD },
+      });
+      const notifyTarget = user.sub === booking.renterId ? booking.ownerId : booking.renterId;
+      await tx.notification.create({
+        data: {
+          userId: notifyTarget,
+          title: 'Booking cancelled',
+          message: `${booking.code} was cancelled: ${body.reason}`,
+          type: NotificationType.BOOKING,
+          bookingId: booking.id,
+        },
+      });
+      return tx.booking.update({
+        where: { id },
+        data: {
+          status: BookingStatus.CANCELLED,
+          cancelledBy: actor?.name ?? user.sub,
+          cancellationReason: body.reason,
+          timeline: {
+            create: {
+              status: 'CANCELLED',
+              note: `Cancelled (${isFreeCancel ? 'free cancellation window' : 'late cancellation policy'}): ${body.reason}`,
+              actorId: user.sub,
+            },
+          },
+        },
+        include: { timeline: true },
+      });
+    });
+  }
+
+  // ---- CHAT ----
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Get('conversations')
+  getConversations(@CurrentUser() user: AuthPayload) {
+    return this.prisma.conversation.findMany({
+      where: { OR: [{ renterId: user.sub }, { ownerId: user.sub }] },
+      include: {
+        product: { select: { id: true, name: true, images: { take: 1, orderBy: { sortOrder: 'asc' } } } },
+        renter: { select: { id: true, name: true, avatarUrl: true } },
+        owner: { select: { id: true, name: true, avatarUrl: true } },
+        messages: { orderBy: { createdAt: 'desc' }, take: 1 },
+      },
+      orderBy: { lastMessageAt: 'desc' },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('conversations')
+  async getOrCreateConversation(
+    @CurrentUser() user: AuthPayload,
+    @Body() body: CreateConversationDto,
+  ) {
+    const existing = await this.prisma.conversation.findFirst({
+      where: {
+        productId: body.productId,
+        OR: [
+          { renterId: user.sub, ownerId: body.ownerId },
+          { ownerId: user.sub, renterId: body.ownerId },
+        ],
+      },
+    });
+    if (existing) return existing;
+
+    return this.prisma.conversation.create({
+      data: {
+        productId: body.productId,
+        ownerId: body.ownerId,
+        renterId: user.sub,
+        bookingId: body.bookingId,
+      },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Get('conversations/:id/messages')
+  async getMessages(@CurrentUser() user: AuthPayload, @Param('id') id: string) {
+    const conv = await this.prisma.conversation.findUnique({ where: { id } });
+    if (!conv || (conv.renterId !== user.sub && conv.ownerId !== user.sub)) {
+      throw new ForbiddenException('Not a participant in this conversation');
+    }
+    await this.prisma.message.updateMany({
+      where: { conversationId: id, senderId: { not: user.sub }, read: false },
+      data: { read: true },
+    });
+    return this.prisma.message.findMany({
+      where: { conversationId: id },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('conversations/:id/messages')
+  async sendMessage(
+    @CurrentUser() user: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: SendMessageDto,
+  ) {
+    const conv = await this.prisma.conversation.findUnique({
+      where: { id },
+      include: { product: { select: { name: true } } },
+    });
+    if (!conv || (conv.renterId !== user.sub && conv.ownerId !== user.sub)) {
+      throw new ForbiddenException('Not a participant in this conversation');
+    }
+    const msg = await this.prisma.message.create({
+      data: { conversationId: id, senderId: user.sub, text: body.text.trim() },
+    });
+    await this.prisma.conversation.update({ where: { id }, data: { lastMessageAt: new Date() } });
+
+    this.chatGateway.emitNewMessage(id, msg);
+    const recipientId = conv.renterId === user.sub ? conv.ownerId : conv.renterId;
+    await this.push.sendToUser(
+      recipientId,
+      conv.product?.name || 'New message on Usrexo',
+      msg.text.length > 100 ? `${msg.text.slice(0, 97)}...` : msg.text,
+      { type: 'CHAT', conversationId: id },
+    );
+    return msg;
+  }
+
+  // ---- NOTIFICATIONS ----
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Get('notifications')
+  getNotifications(@CurrentUser() user: AuthPayload) {
+    return this.prisma.notification.findMany({
+      where: { userId: user.sub },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Patch('notifications/read-all')
+  markAllRead(@CurrentUser() user: AuthPayload) {
+    return this.prisma.notification.updateMany({
+      where: { userId: user.sub, read: false },
+      data: { read: true },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Patch('notifications/:id/read')
+  markNotificationRead(@CurrentUser() user: AuthPayload, @Param('id') id: string) {
+    return this.prisma.notification.updateMany({
+      where: { id, userId: user.sub },
+      data: { read: true },
+    });
+  }
+
+  // ---- PAYMENTS, EARNINGS, REVIEWS, REPORTS ----
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Get('payments')
+  getMyPayments(@CurrentUser() user: AuthPayload) {
+    return this.prisma.payment.findMany({
+      where: { OR: [{ renterId: user.sub }, { booking: { ownerId: user.sub } }] },
+      include: { booking: { select: { code: true, product: { select: { name: true } } } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Get('owner/earnings')
+  getOwnerEarnings(@CurrentUser() user: AuthPayload) {
+    return this.prisma.payout.findMany({
+      where: { ownerId: user.sub },
+      include: { booking: { select: { code: true, product: { select: { name: true } } } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Get('reviews/me')
+  getMyReviews(@CurrentUser() user: AuthPayload) {
+    return this.prisma.review.findMany({
+      where: { OR: [{ reviewerId: user.sub }, { targetUserId: user.sub }] },
+      include: {
+        product: { select: { id: true, name: true } },
+        reviewer: { select: { id: true, name: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('reviews')
+  async createReview(@CurrentUser() user: AuthPayload, @Body() body: CreateReviewDto) {
+    const booking = await this.prisma.booking.findUnique({ where: { id: body.bookingId } });
+    if (!booking || booking.renterId !== user.sub) {
+      throw new ForbiddenException('Only the renter can review this booking');
+    }
+    if (booking.status !== BookingStatus.COMPLETED) {
+      throw new BadRequestException('Only completed bookings can be reviewed');
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const review = await tx.review.create({
+        data: {
+          bookingId: booking.id,
+          productId: booking.productId,
+          reviewerId: user.sub,
+          targetUserId: booking.ownerId,
+          rating: body.rating,
+          comment: body.comment.trim(),
+        },
+      });
+      const prodAgg = await tx.review.aggregate({
+        where: { productId: booking.productId },
+        _avg: { rating: true },
+        _count: { rating: true },
+      });
+      await tx.product.update({
+        where: { id: booking.productId },
+        data: {
+          rating: Number((prodAgg._avg.rating ?? 5).toFixed(1)),
+          reviewCount: prodAgg._count.rating,
+        },
+      });
+      const userAgg = await tx.review.aggregate({
+        where: { targetUserId: booking.ownerId },
+        _avg: { rating: true },
+        _count: { rating: true },
+      });
+      await tx.user.update({
+        where: { id: booking.ownerId },
+        data: {
+          rating: Number((userAgg._avg.rating ?? 5).toFixed(1)),
+          reviewCount: userAgg._count.rating,
+        },
+      });
+      return review;
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @Post('reports')
+  async createReport(@CurrentUser() user: AuthPayload, @Body() body: CreateReportDto) {
+    const code = 'DSP-' + Math.floor(400 + Math.random() * 599);
+
+    return this.prisma.$transaction(async (tx) => {
+      const report = await tx.reportDispute.create({
+        data: {
+          code,
+          reporterId: user.sub,
+          targetType: body.targetType,
+          targetId: body.targetId,
+          targetLabel: body.targetLabel,
+          reason: body.reason,
+          description: body.description,
+          priority: body.priority,
+        },
+      });
+
+      if (body.targetType === ReportTargetType.BOOKING) {
+        const booking = await tx.booking.findUnique({ where: { id: body.targetId } });
+        if (booking) {
+          await tx.booking.update({
+            where: { id: booking.id },
+            data: {
+              status: BookingStatus.DISPUTED,
+              timeline: {
+                create: {
+                  status: 'DISPUTED',
+                  note: `Dispute ${code} filed: ${body.reason}`,
+                  actorId: user.sub,
+                },
+              },
+            },
+          });
+          await tx.payout.updateMany({
+            where: { bookingId: booking.id },
+            data: { status: PayoutStatus.ON_HOLD },
+          });
+        }
+      }
+
+      return report;
+    });
+  }
+}
