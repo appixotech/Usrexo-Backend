@@ -23,8 +23,16 @@ async function bootstrap() {
   const app = await NestFactory.create(AppModule, { rawBody: true });
 
   app.use(helmet());
-  const origins = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://localhost:5174').split(',');
-  app.enableCors({ origin: origins, credentials: true });
+  const origins = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://localhost:5174')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  app.enableCors({
+    origin: origins,
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+  });
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
   app.useGlobalFilters(new GlobalHttpExceptionFilter());
   app.useGlobalInterceptors(new LoggingInterceptor());
@@ -39,7 +47,7 @@ async function bootstrap() {
   SwaggerModule.setup('api/docs', app, doc);
 
   const port = Number(process.env.PORT || 4000);
-  await app.listen(port);
+  await app.listen(port, '0.0.0.0');
   console.log(`Usrexo API running at http://localhost:${port}`);
   console.log(`Swagger docs at   http://localhost:${port}/api/docs`);
 }
