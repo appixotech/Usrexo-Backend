@@ -26,6 +26,8 @@ import {
   ProductCondition,
   RentalUnit,
   ReportTargetType,
+  UserRole,
+  UserStatus,
 } from '@prisma/client';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
@@ -327,6 +329,7 @@ export class AppApiController {
           ...(body.email !== undefined ? { email: body.email?.trim().toLowerCase() } : {}),
           ...(normalizedPhone ? { phone: normalizedPhone } : {}),
           ...(body.location ? { location: body.location.trim() } : {}),
+          ...(body.avatarUrl !== undefined ? { avatarUrl: body.avatarUrl?.trim() || null } : {}),
           ...(body.isOwnerEnabled !== undefined ? { isOwnerEnabled: body.isOwnerEnabled } : {}),
           basicVerified: true,
         },
@@ -349,6 +352,88 @@ export class AppApiController {
       }
       throw e;
     }
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @ApiOperation({ summary: 'Permanently delete & anonymize current user account (Play Store / App Store requirement)' })
+  @Delete('me')
+  async deleteMe(@CurrentUser() user: AuthPayload) {
+    const account = await this.prisma.user.findUnique({
+      where: { id: user.sub },
+      select: { id: true, role: true },
+    });
+    if (!account) throw new NotFoundException('Account not found');
+    if (account.role !== UserRole.USER) {
+      throw new ForbiddenException('Admin accounts cannot be deleted from the mobile app.');
+    }
+
+    const activeStatuses: BookingStatus[] = [
+      BookingStatus.PENDING,
+      BookingStatus.ACCEPTED,
+      BookingStatus.PAYMENT_PENDING,
+      BookingStatus.CONFIRMED,
+      BookingStatus.ACTIVE,
+      BookingStatus.RETURN_PENDING,
+      BookingStatus.DISPUTED,
+    ];
+
+    const [activeBooking, pendingPayout] = await Promise.all([
+      this.prisma.booking.findFirst({
+        where: {
+          OR: [{ renterId: user.sub }, { ownerId: user.sub }],
+          status: { in: activeStatuses },
+        },
+        select: { code: true },
+      }),
+      this.prisma.payout.findFirst({
+        where: {
+          ownerId: user.sub,
+          status: { in: [PayoutStatus.PENDING, PayoutStatus.PROCESSING] },
+        },
+        select: { id: true },
+      }),
+    ]);
+
+    if (activeBooking) {
+      throw new ConflictException(
+        `Please finish or cancel active booking ${activeBooking.code} before deleting your account.`,
+      );
+    }
+    if (pendingPayout) {
+      throw new ConflictException(
+        'You have pending payouts being processed. Please wait until payout settles before deleting your account.',
+      );
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.product.updateMany({
+        where: { ownerId: user.sub, status: { in: [ListingStatus.APPROVED, ListingStatus.PENDING_APPROVAL] } },
+        data: { status: ListingStatus.PAUSED },
+      });
+      await tx.address.deleteMany({ where: { userId: user.sub } });
+      await tx.user.update({
+        where: { id: user.sub },
+        data: {
+          name: 'Deleted User',
+          phone: null,
+          email: null,
+          googleId: null,
+          appleId: null,
+          firebaseUid: null,
+          avatarUrl: null,
+          passwordHash: null,
+          fcmTokens: [],
+          location: '',
+          isOwnerEnabled: false,
+          verifiedMobile: false,
+          status: UserStatus.SUSPENDED,
+        },
+      });
+    });
+
+    this.invalidateHomeCache();
+    return { deleted: true };
   }
 
   @ApiBearerAuth()

@@ -60,6 +60,12 @@ export class UpdateProfileDto {
   @MaxLength(120)
   location?: string;
 
+  @ApiPropertyOptional({ nullable: true })
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsString()
+  @MaxLength(500)
+  avatarUrl?: string | null;
+
   @ApiPropertyOptional()
   @IsOptional()
   @IsBoolean()
