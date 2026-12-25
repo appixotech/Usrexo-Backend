@@ -1,4 +1,4 @@
-import { haversineKm, parseGoogleAddressComponents } from './location.service';
+import { haversineKm, parseGoogleAddressComponents, sanitizeSessionToken } from './location.service';
 
 describe('location helpers', () => {
   it('computes accurate rounded haversine distance in km', () => {
@@ -47,5 +47,12 @@ describe('location helpers', () => {
       state: 'Karnataka',
       pincode: '560038',
     });
+  });
+
+  it('validates Google Places sessionToken format cleanly', () => {
+    expect(sanitizeSessionToken('  abc12345-def6-7890  ')).toBe('abc12345-def6-7890');
+    expect(sanitizeSessionToken('short')).toBeUndefined();
+    expect(sanitizeSessionToken('bad token with spaces!')).toBeUndefined();
+    expect(sanitizeSessionToken(undefined)).toBeUndefined();
   });
 });

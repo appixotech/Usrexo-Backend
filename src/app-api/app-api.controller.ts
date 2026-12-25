@@ -15,6 +15,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import {
   BookingStatus,
   DepositStatus,
@@ -104,18 +105,21 @@ export class AppApiController {
   // ---- GOOGLE MAPS LOCATION PROXY (KEY STAYS SERVER-SIDE) ----
 
   @ApiOperation({ summary: 'Search Indian locations via Google Places Autocomplete' })
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @Get('location/autocomplete')
-  locationAutocomplete(@Query('q') q = '') {
-    return this.location.autocomplete(q);
+  locationAutocomplete(@Query('q') q = '', @Query('sessionToken') sessionToken?: string) {
+    return this.location.autocomplete(q, sessionToken);
   }
 
   @ApiOperation({ summary: 'Resolve Google Place ID to area, city, state, pincode, lat/lng' })
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Get('location/place')
-  locationPlace(@Query('placeId') placeId = '') {
-    return this.location.placeDetails(placeId);
+  locationPlace(@Query('placeId') placeId = '', @Query('sessionToken') sessionToken?: string) {
+    return this.location.placeDetails(placeId, sessionToken);
   }
 
   @ApiOperation({ summary: 'Reverse geocode device GPS coordinates to Indian address' })
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
   @Get('location/reverse')
   locationReverse(@Query('lat') lat = '', @Query('lng') lng = '') {
     return this.location.reverseGeocode(Number(lat), Number(lng));

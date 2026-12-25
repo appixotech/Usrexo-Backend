@@ -402,21 +402,33 @@ export class AdminApiController {
   async updatePayout(
     @CurrentUser() admin: AuthPayload,
     @Param('id') id: string,
-    @Body() body: { status: PayoutStatus },
+    @Body() body: { status: PayoutStatus; utrRef?: string },
   ) {
+    const cleanedUtr = typeof body.utrRef === 'string' ? body.utrRef.trim().slice(0, 80) : '';
     const updated = await this.prisma.payout.update({
       where: { id },
-      data: { status: body.status, ...(body.status === PayoutStatus.PAID ? { processedAt: new Date() } : {}) },
+      data: {
+        status: body.status,
+        ...(body.status === PayoutStatus.PAID ? { processedAt: new Date() } : {}),
+        ...(cleanedUtr ? { utrRef: cleanedUtr } : {}),
+      },
       include: { booking: { select: { code: true } } },
     });
-    await this.log(admin.sub, 'UPDATE_PAYOUT', 'Payout', id, body.status);
+    await this.log(
+      admin.sub,
+      'UPDATE_PAYOUT',
+      'Payout',
+      id,
+      cleanedUtr ? `${body.status} (UTR: ${cleanedUtr})` : body.status,
+    );
 
     if (body.status === PayoutStatus.PAID || body.status === PayoutStatus.ON_HOLD) {
       const code = updated.booking?.code || '';
       const title = body.status === PayoutStatus.PAID ? 'Payout sent!' : 'Payout placed on hold';
+      const utrNote = updated.utrRef ? ` (UTR: ${updated.utrRef})` : '';
       const message =
         body.status === PayoutStatus.PAID
-          ? `Your payout of ₹${updated.netPayout} for ${code} has been marked PAID.`
+          ? `Your payout of ₹${updated.netPayout} for ${code} has been marked PAID${utrNote}.`
           : `Your payout of ₹${updated.netPayout} for ${code} is temporarily on hold pending review.`;
       await this.prisma.notification.create({
         data: {

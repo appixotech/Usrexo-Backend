@@ -375,6 +375,7 @@ model Payout {
   netPayout          Int
   status             PayoutStatus @default(PENDING)
   bankAccount        String       @default("Linked Bank")
+  utrRef             String?
   processedAt        DateTime?
   createdAt          DateTime     @default(now())
   updatedAt          DateTime     @updatedAt

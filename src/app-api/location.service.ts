@@ -63,6 +63,12 @@ export function parseGoogleAddressComponents(
   };
 }
 
+export function sanitizeSessionToken(raw?: string): string | undefined {
+  const token = (raw ?? '').trim();
+  if (!token) return undefined;
+  return /^[a-zA-Z0-9_-]{8,128}$/.test(token) ? token : undefined;
+}
+
 @Injectable()
 export class LocationService {
   private readonly placeCache = new Map<string, { data: ResolvedLocation; expiresAt: number }>();
@@ -84,9 +90,10 @@ export class LocationService {
     return key;
   }
 
-  async autocomplete(rawQuery: string): Promise<PlaceSuggestion[]> {
+  async autocomplete(rawQuery: string, rawSessionToken?: string): Promise<PlaceSuggestion[]> {
     const q = rawQuery.trim();
     if (q.length < 2) return [];
+    const sessionToken = sanitizeSessionToken(rawSessionToken);
     const apiKey = this.getApiKey();
 
     // 1. Try classic Places Autocomplete API first
@@ -94,6 +101,7 @@ export class LocationService {
       const url = new URL('https://maps.googleapis.com/maps/api/place/autocomplete/json');
       url.searchParams.set('input', q);
       url.searchParams.set('components', 'country:in');
+      if (sessionToken) url.searchParams.set('sessiontoken', sessionToken);
       url.searchParams.set('key', apiKey);
       const res = await fetch(url.toString());
       const json: any = await res.json();
@@ -124,6 +132,7 @@ export class LocationService {
       body: JSON.stringify({
         input: q,
         includedRegionCodes: ['in'],
+        ...(sessionToken ? { sessionToken } : {}),
       }),
     });
     const jsonNew: any = await resNew.json();
@@ -146,13 +155,14 @@ export class LocationService {
       .filter((s: PlaceSuggestion) => s.placeId.length > 0);
   }
 
-  async placeDetails(placeIdRaw: string): Promise<ResolvedLocation> {
+  async placeDetails(placeIdRaw: string, rawSessionToken?: string): Promise<ResolvedLocation> {
     const placeId = placeIdRaw.trim();
     if (!placeId) throw new BadRequestException('placeId is required');
 
     const cached = this.placeCache.get(placeId);
     if (cached && cached.expiresAt > Date.now()) return cached.data;
 
+    const sessionToken = sanitizeSessionToken(rawSessionToken);
     const apiKey = this.getApiKey();
     let resolved: ResolvedLocation | null = null;
 
@@ -161,6 +171,7 @@ export class LocationService {
       const url = new URL('https://maps.googleapis.com/maps/api/place/details/json');
       url.searchParams.set('place_id', placeId);
       url.searchParams.set('fields', 'formatted_address,address_components,geometry');
+      if (sessionToken) url.searchParams.set('sessiontoken', sessionToken);
       url.searchParams.set('key', apiKey);
       const res = await fetch(url.toString());
       const json: any = await res.json();
@@ -184,7 +195,9 @@ export class LocationService {
 
     // 2. Fallback to Places API (New)
     if (!resolved) {
-      const resNew = await fetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`, {
+      const placeUrl = new URL(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`);
+      if (sessionToken) placeUrl.searchParams.set('sessionToken', sessionToken);
+      const resNew = await fetch(placeUrl.toString(), {
         headers: {
           'X-Goog-Api-Key': apiKey,
           'X-Goog-FieldMask': 'id,formattedAddress,addressComponents,location',
