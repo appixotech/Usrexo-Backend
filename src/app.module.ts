@@ -9,6 +9,7 @@ import { AppApiController } from './app-api/app-api.controller';
 import { AdminApiController } from './admin-api/admin-api.controller';
 import { WebhooksController } from './webhooks/webhooks.controller';
 import { BookingJobsService } from './jobs/booking-jobs.service';
+import { LocationService } from './app-api/location.service';
 import { PushNotificationService } from './notifications/push.service';
 import { ChatGateway } from './chat/chat.gateway';
 
@@ -29,6 +30,7 @@ import { ChatGateway } from './chat/chat.gateway';
   controllers: [AppApiController, AdminApiController, WebhooksController],
   providers: [
     BookingJobsService,
+    LocationService,
     PushNotificationService,
     ChatGateway,
     {

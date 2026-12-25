@@ -36,6 +36,7 @@ import { AppAuthGuard, AuthPayload, CurrentUser } from '../common/guards';
 import { PushNotificationService } from '../notifications/push.service';
 import { ChatGateway } from '../chat/chat.gateway';
 import { calculateBookingPrice } from './booking-pricing';
+import { haversineKm, LocationService } from './location.service';
 import {
   BookingQuoteDto,
   CancelBookingDto,
@@ -81,6 +82,7 @@ export class AppApiController {
     private prisma: PrismaService,
     private push: PushNotificationService,
     private chatGateway: ChatGateway,
+    private location: LocationService,
   ) {}
 
   // ---- HEALTH & READINESS ----
@@ -96,6 +98,26 @@ export class AppApiController {
       db = 'disconnected';
     }
     return { status: 'ok', service: 'usrexo-backend', database: db, timestamp: new Date().toISOString() };
+  }
+
+  // ---- GOOGLE MAPS LOCATION PROXY (KEY STAYS SERVER-SIDE) ----
+
+  @ApiOperation({ summary: 'Search Indian locations via Google Places Autocomplete' })
+  @Get('location/autocomplete')
+  locationAutocomplete(@Query('q') q = '') {
+    return this.location.autocomplete(q);
+  }
+
+  @ApiOperation({ summary: 'Resolve Google Place ID to area, city, state, pincode, lat/lng' })
+  @Get('location/place')
+  locationPlace(@Query('placeId') placeId = '') {
+    return this.location.placeDetails(placeId);
+  }
+
+  @ApiOperation({ summary: 'Reverse geocode device GPS coordinates to Indian address' })
+  @Get('location/reverse')
+  locationReverse(@Query('lat') lat = '', @Query('lng') lng = '') {
+    return this.location.reverseGeocode(Number(lat), Number(lng));
   }
 
   // ---- PUBLIC DISCOVERY ----
@@ -166,11 +188,29 @@ export class AppApiController {
     @Query('categoryId') categoryId?: string,
     @Query('city') city?: string,
     @Query('maxPrice') maxPrice?: string,
-    @Query('sort') sort?: 'popular' | 'price_low' | 'price_high',
+    @Query('lat') latRaw?: string,
+    @Query('lng') lngRaw?: string,
+    @Query('radiusKm') radiusKmRaw?: string,
+    @Query('sort') sort?: 'popular' | 'nearest' | 'price_low' | 'price_high',
   ) {
+    const userLat = latRaw !== undefined && latRaw !== '' ? Number(latRaw) : NaN;
+    const userLng = lngRaw !== undefined && lngRaw !== '' ? Number(lngRaw) : NaN;
+    const hasCoords =
+      Number.isFinite(userLat) &&
+      Number.isFinite(userLng) &&
+      userLat >= -90 &&
+      userLat <= 90 &&
+      userLng >= -180 &&
+      userLng <= 180;
+    const radiusKm = radiusKmRaw !== undefined && radiusKmRaw !== '' ? Number(radiusKmRaw) : NaN;
+    const hasRadius = hasCoords && Number.isFinite(radiusKm) && radiusKm > 0;
+
     const where: any = { status: ListingStatus.APPROVED };
     if (categoryId && categoryId !== 'all') where.categoryId = categoryId;
-    if (city && city !== 'All') where.city = { contains: city, mode: 'insensitive' };
+    // Only filter by exact city string when we do NOT have GPS/place coordinates
+    if (!hasCoords && city && city !== 'All') {
+      where.city = { contains: city, mode: 'insensitive' };
+    }
     if (maxPrice) where.dailyPrice = { lte: Number(maxPrice) };
     if (q?.trim()) {
       const term = q.trim();
@@ -178,6 +218,7 @@ export class AppApiController {
         { name: { contains: term, mode: 'insensitive' } },
         { description: { contains: term, mode: 'insensitive' } },
         { location: { contains: term, mode: 'insensitive' } },
+        { city: { contains: term, mode: 'insensitive' } },
       ];
     }
 
@@ -188,7 +229,7 @@ export class AppApiController {
         ? { dailyPrice: 'desc' }
         : { bookingCount: 'desc' };
 
-    return this.prisma.product.findMany({
+    const rows = await this.prisma.product.findMany({
       where,
       orderBy,
       include: {
@@ -197,6 +238,31 @@ export class AppApiController {
         owner: { select: { id: true, name: true, rating: true, kycStatus: true } },
       },
     });
+
+    // Compute rounded distanceKm & strip exact private lat/lng (Airbnb-style privacy)
+    let mapped = rows.map(({ lat, lng, ...pub }) => {
+      const distanceKm =
+        hasCoords && lat != null && lng != null ? haversineKm(userLat, userLng, lat, lng) : null;
+      return {
+        ...pub,
+        distanceKm,
+      };
+    });
+
+    if (hasRadius) {
+      mapped = mapped.filter((p) => p.distanceKm !== null && p.distanceKm <= radiusKm);
+    }
+
+    if (sort === 'nearest' && hasCoords) {
+      mapped.sort((a, b) => {
+        if (a.distanceKm === null && b.distanceKm === null) return 0;
+        if (a.distanceKm === null) return 1;
+        if (b.distanceKm === null) return -1;
+        return a.distanceKm - b.distanceKm;
+      });
+    }
+
+    return mapped;
   }
 
   @Get('products/:id')
@@ -229,7 +295,9 @@ export class AppApiController {
       },
     });
     if (!product) throw new NotFoundException('Product not found');
-    return product;
+    // Do not expose exact owner coordinates publicly
+    const { lat: _lat, lng: _lng, ...publicProduct } = product;
+    return publicProduct;
   }
 
   // ---- PRESIGNED MEDIA UPLOAD ----
@@ -540,6 +608,8 @@ export class AppApiController {
           securityDeposit: body.securityDeposit,
           location: body.location.trim(),
           city: body.city?.trim() || body.location.split(',')[0].trim(),
+          ...(body.lat !== undefined ? { lat: body.lat } : {}),
+          ...(body.lng !== undefined ? { lng: body.lng } : {}),
           minRentalDays: body.minRentalDays ?? 1,
           pickupMethod: body.pickupMethod ?? PickupMethod.OWNER_PICKUP,
           condition: body.condition ?? ProductCondition.LIKE_NEW,
@@ -593,6 +663,8 @@ export class AppApiController {
           ...(body.securityDeposit !== undefined ? { securityDeposit: body.securityDeposit } : {}),
           ...(body.location ? { location: body.location.trim() } : {}),
           ...(body.city ? { city: body.city.trim() } : {}),
+          ...(body.lat !== undefined ? { lat: body.lat } : {}),
+          ...(body.lng !== undefined ? { lng: body.lng } : {}),
           ...(body.pickupMethod ? { pickupMethod: body.pickupMethod } : {}),
           ...(body.condition ? { condition: body.condition } : {}),
           ...(body.instructions !== undefined ? { instructions: body.instructions.trim() } : {}),
