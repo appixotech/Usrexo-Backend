@@ -150,10 +150,15 @@ model User {
   role             UserRole   @default(USER)
   status           UserStatus @default(ACTIVE)
   adminPermissions String[]   @default([])
-  rating           Float      @default(5.0)
-  reviewCount      Int        @default(0)
-  totalEarnings    Int        @default(0)
-  createdAt        DateTime   @default(now())
+  rating              Float      @default(5.0)
+  reviewCount         Int        @default(0)
+  totalEarnings       Int        @default(0)
+  payoutMethod        String?
+  payoutUpiId         String?
+  payoutAccountName   String?
+  payoutAccountNumber String?
+  payoutIfsc          String?
+  createdAt           DateTime   @default(now())
   updatedAt        DateTime   @updatedAt
 
   addresses             Address[]

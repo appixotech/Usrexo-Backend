@@ -29,6 +29,36 @@ import {
   ReportTargetType,
 } from '@prisma/client';
 
+export class UpdatePayoutDetailsDto {
+  @ApiProperty({ enum: ['UPI', 'BANK'] })
+  @IsIn(['UPI', 'BANK'])
+  method!: 'UPI' | 'BANK';
+
+  @ApiPropertyOptional({ example: 'owner@okaxis' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  upiId?: string;
+
+  @ApiPropertyOptional({ example: 'Raghaw Sharma' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  accountName?: string;
+
+  @ApiPropertyOptional({ example: '123456789012' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(30)
+  accountNumber?: string;
+
+  @ApiPropertyOptional({ example: 'HDFC0001234' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(15)
+  ifsc?: string;
+}
+
 export class RegisterFcmTokenDto {
   @ApiProperty({ description: 'Firebase Cloud Messaging device registration token' })
   @IsString()

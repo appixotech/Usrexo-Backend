@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, NotFoundException, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import {
   BannerPlacement,
@@ -289,16 +289,110 @@ export class AdminApiController {
     @Param('id') id: string,
     @Body() body: { status: PaymentStatus; depositStatus: DepositStatus },
   ) {
+    const existing = await this.prisma.payment.findUnique({
+      where: { id },
+      include: { booking: { select: { id: true, code: true } } },
+    });
+    if (!existing) throw new NotFoundException('Payment not found');
+
+    let razorpayRefundId: string | null = null;
+    const isRefundAction =
+      existing.depositStatus === DepositStatus.HELD &&
+      (body.status === PaymentStatus.DEPOSIT_REFUNDED || body.status === PaymentStatus.REFUNDED);
+
+    const keyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
+    const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
+
+    if (isRefundAction && existing.gatewayRef.startsWith('pay_') && keyId && keySecret) {
+      const refundAmountInr =
+        body.status === PaymentStatus.REFUNDED ? existing.totalAmount : existing.depositAmount;
+      if (refundAmountInr > 0) {
+        const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+        const rzRes = await fetch(
+          `https://api.razorpay.com/v1/payments/${encodeURIComponent(existing.gatewayRef)}/refund`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: authHeader,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              amount: Math.round(refundAmountInr * 100),
+              notes: {
+                bookingCode: existing.booking?.code || '',
+                reason:
+                  body.status === PaymentStatus.REFUNDED
+                    ? 'Full refund by Usrexo Admin'
+                    : 'Security deposit refund by Usrexo Admin',
+              },
+            }),
+          },
+        );
+        const rzData: any = await rzRes.json().catch(() => ({}));
+        if (!rzRes.ok) {
+          throw new BadRequestException(
+            rzData?.error?.description || `Razorpay refund failed (${rzRes.status})`,
+          );
+        }
+        razorpayRefundId = rzData?.id ? String(rzData.id) : null;
+      }
+    }
+
     const updated = await this.prisma.payment.update({ where: { id }, data: body });
-    await this.log(admin.sub, 'UPDATE_PAYMENT', 'Payment', id, JSON.stringify(body));
-    return updated;
+    await this.log(
+      admin.sub,
+      'UPDATE_PAYMENT',
+      'Payment',
+      id,
+      JSON.stringify({ ...body, razorpayRefundId }),
+    );
+
+    if (isRefundAction) {
+      const refundedAmt =
+        body.status === PaymentStatus.REFUNDED ? existing.totalAmount : existing.depositAmount;
+      const code = existing.booking?.code || '';
+      const title =
+        body.status === PaymentStatus.REFUNDED ? 'Full refund initiated!' : 'Security deposit refunded!';
+      const message = `₹${refundedAmt} for ${code} has been refunded to your original payment method${
+        razorpayRefundId ? ` (Ref: ${razorpayRefundId})` : ''
+      }.`;
+      await this.prisma.notification.create({
+        data: {
+          userId: existing.renterId,
+          title,
+          message,
+          type: NotificationType.PAYMENT,
+          bookingId: existing.bookingId,
+        },
+      });
+      await this.push.sendToUser(existing.renterId, title, message, {
+        type: 'PAYMENT',
+        bookingId: existing.bookingId,
+      });
+    }
+
+    return { ...updated, razorpayRefundId };
   }
 
   @RequirePermission('payouts')
   @Get('payouts')
   getPayouts() {
     return this.prisma.payout.findMany({
-      include: { owner: { select: { id: true, name: true } }, booking: { select: { code: true } } },
+      include: {
+        owner: {
+          select: {
+            id: true,
+            name: true,
+            phone: true,
+            payoutMethod: true,
+            payoutUpiId: true,
+            payoutAccountName: true,
+            payoutAccountNumber: true,
+            payoutIfsc: true,
+          },
+        },
+        booking: { select: { code: true } },
+      },
       orderBy: { createdAt: 'desc' },
     });
   }

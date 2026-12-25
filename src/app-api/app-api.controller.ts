@@ -53,6 +53,7 @@ import {
   SendMessageDto,
   ToggleListingStatusDto,
   UpdateListingDto,
+  UpdatePayoutDetailsDto,
   UpdateProfileDto,
   VerifyOtpActionDto,
 } from './dto';
@@ -378,6 +379,11 @@ export class AppApiController {
         rating: true,
         reviewCount: true,
         totalEarnings: true,
+        payoutMethod: true,
+        payoutUpiId: true,
+        payoutAccountName: true,
+        payoutAccountNumber: true,
+        payoutIfsc: true,
         createdAt: true,
         addresses: { orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] },
       },
@@ -495,6 +501,11 @@ export class AppApiController {
           location: '',
           isOwnerEnabled: false,
           verifiedMobile: false,
+          payoutMethod: null,
+          payoutUpiId: null,
+          payoutAccountName: null,
+          payoutAccountNumber: null,
+          payoutIfsc: null,
           status: UserStatus.SUSPENDED,
         },
       });
@@ -502,6 +513,69 @@ export class AppApiController {
 
     this.invalidateHomeCache();
     return { deleted: true };
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @ApiOperation({ summary: 'Save owner payout destination (UPI ID or Bank Account + IFSC)' })
+  @Patch('me/payout-details')
+  async updatePayoutDetails(@CurrentUser() user: AuthPayload, @Body() body: UpdatePayoutDetailsDto) {
+    if (body.method === 'UPI') {
+      const upi = (body.upiId ?? '').trim();
+      if (!/^[a-zA-Z0-9._-]{2,64}@[a-zA-Z]{2,32}$/.test(upi)) {
+        throw new BadRequestException('Enter a valid UPI ID (e.g. name@okaxis)');
+      }
+      return this.prisma.user.update({
+        where: { id: user.sub },
+        data: {
+          payoutMethod: 'UPI',
+          payoutUpiId: upi,
+          payoutAccountName: null,
+          payoutAccountNumber: null,
+          payoutIfsc: null,
+        },
+        select: {
+          id: true,
+          payoutMethod: true,
+          payoutUpiId: true,
+          payoutAccountName: true,
+          payoutAccountNumber: true,
+          payoutIfsc: true,
+        },
+      });
+    }
+
+    const accountName = (body.accountName ?? '').trim();
+    const accountNumber = (body.accountNumber ?? '').replace(/\s+/g, '');
+    const ifsc = (body.ifsc ?? '').trim().toUpperCase();
+    if (accountName.length < 2) {
+      throw new BadRequestException('Enter the account holder name');
+    }
+    if (!/^\d{9,18}$/.test(accountNumber)) {
+      throw new BadRequestException('Enter a valid bank account number (9–18 digits)');
+    }
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+      throw new BadRequestException('Enter a valid 11-character IFSC code (e.g. HDFC0001234)');
+    }
+
+    return this.prisma.user.update({
+      where: { id: user.sub },
+      data: {
+        payoutMethod: 'BANK',
+        payoutUpiId: null,
+        payoutAccountName: accountName,
+        payoutAccountNumber: accountNumber,
+        payoutIfsc: ifsc,
+      },
+      select: {
+        id: true,
+        payoutMethod: true,
+        payoutUpiId: true,
+        payoutAccountName: true,
+        payoutAccountNumber: true,
+        payoutIfsc: true,
+      },
+    });
   }
 
   @ApiBearerAuth()
@@ -1140,6 +1214,22 @@ export class AppApiController {
           gatewayRef,
         },
       });
+      const ownerPayoutUser = await tx.user.findUnique({
+        where: { id: booking.ownerId },
+        select: {
+          payoutMethod: true,
+          payoutUpiId: true,
+          payoutAccountNumber: true,
+          payoutIfsc: true,
+        },
+      });
+      const bankAccountLabel =
+        ownerPayoutUser?.payoutMethod === 'UPI' && ownerPayoutUser.payoutUpiId
+          ? `UPI: ${ownerPayoutUser.payoutUpiId}`
+          : ownerPayoutUser?.payoutMethod === 'BANK' && ownerPayoutUser.payoutAccountNumber
+          ? `A/C ••••${ownerPayoutUser.payoutAccountNumber.slice(-4)} (${ownerPayoutUser.payoutIfsc || 'IFSC'})`
+          : 'Not linked yet';
+
       await tx.payout.create({
         data: {
           ownerId: booking.ownerId,
@@ -1147,6 +1237,7 @@ export class AppApiController {
           grossRental: booking.rentalSubtotal,
           commissionDeducted: booking.platformCommission,
           netPayout: booking.ownerEarnings,
+          bankAccount: bankAccountLabel,
           status: PayoutStatus.PENDING,
         },
       });
@@ -1305,10 +1396,7 @@ export class AppApiController {
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
-      await tx.payment.updateMany({
-        where: { bookingId: id },
-        data: { status: PaymentStatus.DEPOSIT_REFUNDED, depositStatus: DepositStatus.REFUNDED },
-      });
+      // Keep deposit HELD for manual inspection & Razorpay refund by Admin during early launch
       await tx.user.update({
         where: { id: booking.ownerId },
         data: { totalEarnings: { increment: booking.ownerEarnings } },
@@ -1316,8 +1404,8 @@ export class AppApiController {
       await tx.notification.create({
         data: {
           userId: booking.renterId,
-          title: 'Rental completed & deposit refunded',
-          message: `Booking ${booking.code} is complete! Your ₹${booking.securityDeposit} deposit is marked refunded.`,
+          title: 'Rental completed — deposit refund queued',
+          message: `Booking ${booking.code} is complete! Your ₹${booking.securityDeposit} security deposit is queued for review & refund by Usrexo.`,
           type: NotificationType.PAYMENT,
           bookingId: booking.id,
         },
@@ -1340,7 +1428,7 @@ export class AppApiController {
           timeline: {
             create: {
               status: 'COMPLETED',
-              note: 'Return verified. Security deposit refunded.',
+              note: 'Return verified via OTP. Security deposit queued for Admin refund review.',
               actorId: user.sub,
             },
           },
@@ -1352,8 +1440,8 @@ export class AppApiController {
     await Promise.all([
       this.push.sendToUser(
         booking.renterId,
-        'Rental completed & deposit refunded',
-        `Booking ${booking.code} is complete! Your ₹${booking.securityDeposit} deposit is marked refunded.`,
+        'Rental completed — deposit refund queued',
+        `Booking ${booking.code} is complete! Your ₹${booking.securityDeposit} deposit is queued for refund.`,
         { type: 'PAYMENT', bookingId: booking.id },
       ),
       this.push.sendToUser(
