@@ -1601,6 +1601,29 @@ export class AppApiController {
 
   @ApiBearerAuth()
   @UseGuards(AppAuthGuard)
+  @ApiOperation({ summary: 'List support tickets & disputes filed by current user' })
+  @Get('reports/me')
+  listMyReports(@CurrentUser() user: AuthPayload) {
+    return this.prisma.reportDispute.findMany({
+      where: { reporterId: user.sub },
+      select: {
+        id: true,
+        code: true,
+        targetType: true,
+        targetLabel: true,
+        reason: true,
+        description: true,
+        status: true,
+        resolutionNote: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
   @Post('reports')
   async createReport(@CurrentUser() user: AuthPayload, @Body() body: CreateReportDto) {
     const code = 'DSP-' + Math.floor(400 + Math.random() * 599);
