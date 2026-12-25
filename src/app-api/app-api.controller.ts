@@ -1534,8 +1534,15 @@ export class AppApiController {
     return this.prisma.review.findMany({
       where: { OR: [{ reviewerId: user.sub }, { targetUserId: user.sub }] },
       include: {
-        product: { select: { id: true, name: true } },
+        product: {
+          select: {
+            id: true,
+            name: true,
+            images: { select: { url: true }, orderBy: { sortOrder: 'asc' }, take: 1 },
+          },
+        },
         reviewer: { select: { id: true, name: true } },
+        targetUser: { select: { id: true, name: true } },
       },
       orderBy: { createdAt: 'desc' },
     });
