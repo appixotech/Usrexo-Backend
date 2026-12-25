@@ -809,7 +809,7 @@ export class AppApiController {
     const end = body.mode === 'HOURLY' ? start : new Date(body.endDate);
     if (end < start) throw new BadRequestException('End date must be on or after start date');
 
-    return this.prisma.$transaction(async (tx) => {
+    const created = await this.prisma.$transaction(async (tx) => {
       const product = await tx.product.findUnique({ where: { id: body.productId } });
       if (!product || product.status !== ListingStatus.APPROVED) {
         throw new NotFoundException('Product not available for booking');
@@ -902,8 +902,17 @@ export class AppApiController {
         },
       });
 
-      return booking;
+      return { booking, productName: product.name };
     });
+
+    await this.push.sendToUser(
+      created.booking.ownerId,
+      'New booking request',
+      `Booking ${created.booking.code} for ${created.productName}. Respond within 12 hours.`,
+      { type: 'BOOKING', bookingId: created.booking.id },
+    );
+
+    return created.booking;
   }
 
   @ApiBearerAuth()
@@ -1199,18 +1208,37 @@ export class AppApiController {
       throw new BadRequestException('Invalid Handover OTP');
     }
 
-    return this.prisma.booking.update({
-      where: { id },
-      data: {
-        status: BookingStatus.ACTIVE,
-        handoverPhotoUrl: body.photoUrl,
-        handoverNotes: body.notes,
-        timeline: {
-          create: { status: 'ACTIVE', note: 'Handover verified via OTP', actorId: user.sub },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.notification.create({
+        data: {
+          userId: booking.renterId,
+          title: 'Handover confirmed — rental started',
+          message: `Booking ${booking.code} is now active. Enjoy your rental and keep Return OTP ready.`,
+          type: NotificationType.BOOKING,
+          bookingId: booking.id,
         },
-      },
-      include: { timeline: true },
+      });
+      return tx.booking.update({
+        where: { id },
+        data: {
+          status: BookingStatus.ACTIVE,
+          handoverPhotoUrl: body.photoUrl,
+          handoverNotes: body.notes,
+          timeline: {
+            create: { status: 'ACTIVE', note: 'Handover verified via OTP', actorId: user.sub },
+          },
+        },
+        include: { timeline: true },
+      });
     });
+
+    await this.push.sendToUser(
+      booking.renterId,
+      'Handover confirmed — rental started',
+      `Booking ${booking.code} is now active. Enjoy your rental!`,
+      { type: 'BOOKING', bookingId: booking.id },
+    );
+    return updated;
   }
 
   @ApiBearerAuth()
@@ -1225,7 +1253,7 @@ export class AppApiController {
       throw new BadRequestException('Only active rentals can initiate return');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       await tx.notification.create({
         data: {
           userId: booking.ownerId,
@@ -1246,6 +1274,14 @@ export class AppApiController {
         include: { timeline: true },
       });
     });
+
+    await this.push.sendToUser(
+      booking.ownerId,
+      'Return ready for inspection',
+      `Renter initiated return for ${booking.code}. Verify Return OTP to complete.`,
+      { type: 'BOOKING', bookingId: booking.id },
+    );
+    return updated;
   }
 
   @ApiBearerAuth()
@@ -1268,7 +1304,7 @@ export class AppApiController {
       throw new BadRequestException('Invalid Return OTP');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       await tx.payment.updateMany({
         where: { bookingId: id },
         data: { status: PaymentStatus.DEPOSIT_REFUNDED, depositStatus: DepositStatus.REFUNDED },
@@ -1282,6 +1318,15 @@ export class AppApiController {
           userId: booking.renterId,
           title: 'Rental completed & deposit refunded',
           message: `Booking ${booking.code} is complete! Your ₹${booking.securityDeposit} deposit is marked refunded.`,
+          type: NotificationType.PAYMENT,
+          bookingId: booking.id,
+        },
+      });
+      await tx.notification.create({
+        data: {
+          userId: booking.ownerId,
+          title: 'Rental completed — payout queued',
+          message: `Return verified for ${booking.code}. ₹${booking.ownerEarnings} enters a 24h cooling window before settlement.`,
           type: NotificationType.PAYMENT,
           bookingId: booking.id,
         },
@@ -1303,6 +1348,22 @@ export class AppApiController {
         include: { timeline: true },
       });
     });
+
+    await Promise.all([
+      this.push.sendToUser(
+        booking.renterId,
+        'Rental completed & deposit refunded',
+        `Booking ${booking.code} is complete! Your ₹${booking.securityDeposit} deposit is marked refunded.`,
+        { type: 'PAYMENT', bookingId: booking.id },
+      ),
+      this.push.sendToUser(
+        booking.ownerId,
+        'Rental completed — payout queued',
+        `Return verified for ${booking.code}. ₹${booking.ownerEarnings} enters a 24h cooling window.`,
+        { type: 'PAYMENT', bookingId: booking.id },
+      ),
+    ]);
+    return updated;
   }
 
   @ApiBearerAuth()
@@ -1333,7 +1394,8 @@ export class AppApiController {
     const hoursUntilStart = (booking.startDate.getTime() - Date.now()) / 3600000;
     const isFreeCancel = hoursUntilStart >= (settings?.freeCancellationHours ?? 24);
 
-    return this.prisma.$transaction(async (tx) => {
+    const notifyTarget = user.sub === booking.renterId ? booking.ownerId : booking.renterId;
+    const updated = await this.prisma.$transaction(async (tx) => {
       await tx.payment.updateMany({
         where: { bookingId: id },
         data: {
@@ -1345,7 +1407,6 @@ export class AppApiController {
         where: { bookingId: id },
         data: { status: PayoutStatus.ON_HOLD },
       });
-      const notifyTarget = user.sub === booking.renterId ? booking.ownerId : booking.renterId;
       await tx.notification.create({
         data: {
           userId: notifyTarget,
@@ -1372,6 +1433,14 @@ export class AppApiController {
         include: { timeline: true },
       });
     });
+
+    await this.push.sendToUser(
+      notifyTarget,
+      'Booking cancelled',
+      `${booking.code} was cancelled: ${body.reason}`,
+      { type: 'BOOKING', bookingId: booking.id },
+    );
+    return updated;
   }
 
   // ---- CHAT ----

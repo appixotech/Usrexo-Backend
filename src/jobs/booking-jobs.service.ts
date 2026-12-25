@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { BookingStatus, NotificationType, PayoutStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PushNotificationService } from '../notifications/push.service';
 
 /**
  * Lightweight background scheduler for booking lifecycle hygiene.
@@ -11,7 +12,10 @@ export class BookingJobsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(BookingJobsService.name);
   private timer: NodeJS.Timeout | null = null;
 
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private push: PushNotificationService,
+  ) {}
 
   onModuleInit() {
     if (process.env.NODE_ENV === 'test' || process.env.DISABLE_CRON === 'true') return;
@@ -62,6 +66,12 @@ export class BookingJobsService implements OnModuleInit, OnModuleDestroy {
           },
         }),
       ]);
+      await this.push.sendToUser(
+        b.renterId,
+        'Booking request expired',
+        `Owner did not respond to ${b.code} within 12 hours. Dates are free to re-book elsewhere.`,
+        { type: 'BOOKING', bookingId: b.id },
+      );
     }
     return stale.length;
   }
@@ -96,6 +106,12 @@ export class BookingJobsService implements OnModuleInit, OnModuleDestroy {
           },
         }),
       ]);
+      await this.push.sendToUser(
+        b.ownerId,
+        'Dates unlocked',
+        `Booking ${b.code} expired unpaid after 24 hours. Your calendar dates are open again.`,
+        { type: 'BOOKING', bookingId: b.id },
+      );
     }
     return unpaid.length;
   }
@@ -118,6 +134,12 @@ export class BookingJobsService implements OnModuleInit, OnModuleDestroy {
           bookingId: b.id,
         },
       });
+      await this.push.sendToUser(
+        b.renterId,
+        'Upcoming return reminder',
+        `Rental ${b.code} ends soon. Initiate return when ready and keep Return OTP handy.`,
+        { type: 'BOOKING', bookingId: b.id },
+      );
     }
     return active.length;
   }

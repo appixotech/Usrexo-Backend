@@ -6,6 +6,7 @@ import {
   DepositStatus,
   KycStatus,
   ListingStatus,
+  NotificationType,
   PaymentStatus,
   PayoutStatus,
   ReportStatus,
@@ -14,6 +15,7 @@ import {
   UserStatus,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PushNotificationService } from '../notifications/push.service';
 import { AdminAuthGuard, AuthPayload, CurrentUser, RequirePermission } from '../common/guards';
 import { paginateResult, parsePagination } from '../common/pagination';
 
@@ -22,7 +24,10 @@ import { paginateResult, parsePagination } from '../common/pagination';
 @UseGuards(AdminAuthGuard)
 @Controller('api/v1/admin')
 export class AdminApiController {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private push: PushNotificationService,
+  ) {}
 
   private log(adminId: string, action: string, entityType: string, entityId?: string, details?: string) {
     return this.prisma.adminAuditLog.create({ data: { adminId, action, entityType, entityId, details } });
@@ -152,6 +157,31 @@ export class AdminApiController {
   ) {
     const updated = await this.prisma.product.update({ where: { id }, data: body });
     await this.log(admin.sub, 'MODERATE_PRODUCT', 'Product', id, JSON.stringify(body));
+
+    if (body.status === ListingStatus.APPROVED || body.status === ListingStatus.REJECTED || body.status === ListingStatus.SUSPENDED) {
+      const title =
+        body.status === ListingStatus.APPROVED
+          ? 'Listing approved & live!'
+          : body.status === ListingStatus.REJECTED
+          ? 'Listing needs updates'
+          : 'Listing suspended';
+      const message =
+        body.status === ListingStatus.APPROVED
+          ? `"${updated.name}" is now live and visible to renters.`
+          : body.status === ListingStatus.REJECTED
+          ? `"${updated.name}" was rejected: ${body.rejectionReason || 'Please update details and resubmit.'}`
+          : `"${updated.name}" was suspended by Admin.`;
+
+      await this.prisma.notification.create({
+        data: {
+          userId: updated.ownerId,
+          title,
+          message,
+          type: NotificationType.SYSTEM,
+        },
+      });
+      await this.push.sendToUser(updated.ownerId, title, message, { type: 'LISTING', productId: updated.id });
+    }
     return updated;
   }
 
@@ -283,8 +313,31 @@ export class AdminApiController {
     const updated = await this.prisma.payout.update({
       where: { id },
       data: { status: body.status, ...(body.status === PayoutStatus.PAID ? { processedAt: new Date() } : {}) },
+      include: { booking: { select: { code: true } } },
     });
     await this.log(admin.sub, 'UPDATE_PAYOUT', 'Payout', id, body.status);
+
+    if (body.status === PayoutStatus.PAID || body.status === PayoutStatus.ON_HOLD) {
+      const code = updated.booking?.code || '';
+      const title = body.status === PayoutStatus.PAID ? 'Payout sent!' : 'Payout placed on hold';
+      const message =
+        body.status === PayoutStatus.PAID
+          ? `Your payout of ₹${updated.netPayout} for ${code} has been marked PAID.`
+          : `Your payout of ₹${updated.netPayout} for ${code} is temporarily on hold pending review.`;
+      await this.prisma.notification.create({
+        data: {
+          userId: updated.ownerId,
+          title,
+          message,
+          type: NotificationType.PAYMENT,
+          bookingId: updated.bookingId,
+        },
+      });
+      await this.push.sendToUser(updated.ownerId, title, message, {
+        type: 'PAYMENT',
+        bookingId: updated.bookingId,
+      });
+    }
     return updated;
   }
 
@@ -304,35 +357,35 @@ export class AdminApiController {
     @Param('id') id: string,
     @Body() body: { status: ReportStatus; resolutionNote?: string; refundAction?: string },
   ) {
-    return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.reportDispute.update({ where: { id }, data: body });
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const saved = await tx.reportDispute.update({ where: { id }, data: body });
 
-      if (updated.targetType === ReportTargetType.BOOKING && body.status === ReportStatus.RESOLVED) {
+      if (saved.targetType === ReportTargetType.BOOKING && body.status === ReportStatus.RESOLVED) {
         await tx.booking.updateMany({
-          where: { id: updated.targetId },
+          where: { id: saved.targetId },
           data: { status: BookingStatus.COMPLETED },
         });
         await tx.bookingEvent.create({
           data: {
-            bookingId: updated.targetId,
+            bookingId: saved.targetId,
             status: 'COMPLETED',
-            note: `[Admin Resolved ${updated.code}] ${body.resolutionNote || 'Resolved'} (${body.refundAction || 'None'})`,
+            note: `[Admin Resolved ${saved.code}] ${body.resolutionNote || 'Resolved'} (${body.refundAction || 'None'})`,
             actorId: admin.sub,
           },
         });
         if (body.refundAction === 'Full Refund') {
           await tx.payment.updateMany({
-            where: { bookingId: updated.targetId },
+            where: { bookingId: saved.targetId },
             data: { status: PaymentStatus.REFUNDED, depositStatus: DepositStatus.REFUNDED },
           });
         } else if (body.refundAction === 'Partial Deposit Deduction') {
           await tx.payment.updateMany({
-            where: { bookingId: updated.targetId },
+            where: { bookingId: saved.targetId },
             data: { status: PaymentStatus.PARTIAL_REFUND, depositStatus: DepositStatus.DEDUCTED },
           });
         } else if (body.refundAction === 'Release Payout') {
           await tx.payout.updateMany({
-            where: { bookingId: updated.targetId },
+            where: { bookingId: saved.targetId },
             data: { status: PayoutStatus.PROCESSING },
           });
         }
@@ -347,8 +400,30 @@ export class AdminApiController {
           details: JSON.stringify(body),
         },
       });
-      return updated;
+      return saved;
     });
+
+    if (body.status === ReportStatus.RESOLVED || body.status === ReportStatus.DISMISSED) {
+      const title =
+        body.status === ReportStatus.RESOLVED
+          ? `Support ticket ${updated.code} resolved`
+          : `Support ticket ${updated.code} closed`;
+      const message = body.resolutionNote?.trim() || 'Open Help & Support → My Tickets to view details.';
+      await this.prisma.notification.create({
+        data: {
+          userId: updated.reporterId,
+          title,
+          message,
+          type: NotificationType.SYSTEM,
+          bookingId: updated.targetType === ReportTargetType.BOOKING ? updated.targetId : undefined,
+        },
+      });
+      await this.push.sendToUser(updated.reporterId, title, message, {
+        type: updated.targetType === ReportTargetType.BOOKING ? 'BOOKING' : 'SYSTEM',
+        ...(updated.targetType === ReportTargetType.BOOKING ? { bookingId: updated.targetId } : {}),
+      });
+    }
+    return updated;
   }
 
   @RequirePermission('reviews')

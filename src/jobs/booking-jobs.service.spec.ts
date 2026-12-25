@@ -14,7 +14,8 @@ describe('BookingJobsService', () => {
       $transaction: jest.fn((ops: Promise<any>[]) => Promise.all(ops)),
     };
 
-    const jobs = new BookingJobsService(prisma);
+    const push: any = { sendToUser: jest.fn().mockResolvedValue(undefined) };
+    const jobs = new BookingJobsService(prisma, push);
     const count = await jobs.expireStalePendingRequests(new Date());
     expect(count).toBe(1);
     expect(update).toHaveBeenCalledWith(
@@ -29,7 +30,8 @@ describe('BookingJobsService', () => {
   it('queues COMPLETED payouts after 24h cooling window', async () => {
     const updateMany = jest.fn().mockResolvedValue({ count: 3 });
     const prisma: any = { payout: { updateMany } };
-    const jobs = new BookingJobsService(prisma);
+    const push: any = { sendToUser: jest.fn().mockResolvedValue(undefined) };
+    const jobs = new BookingJobsService(prisma, push);
     const count = await jobs.queueCompletedPayouts(new Date());
     expect(count).toBe(3);
     expect(updateMany).toHaveBeenCalledWith(
