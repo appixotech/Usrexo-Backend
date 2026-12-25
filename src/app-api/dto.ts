@@ -16,6 +16,7 @@ import {
   MaxLength,
   Min,
   MinLength,
+  ValidateIf,
 } from 'class-validator';
 import {
   ListingStatus,
@@ -211,11 +212,11 @@ export class UpdateListingDto {
   @IsString({ each: true })
   images?: string[];
 
-  @ApiPropertyOptional()
-  @IsOptional()
+  @ApiPropertyOptional({ nullable: true })
+  @ValidateIf((_, v) => v !== null && v !== undefined)
   @IsInt()
   @Min(1)
-  hourlyPrice?: number;
+  hourlyPrice?: number | null;
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -223,11 +224,18 @@ export class UpdateListingDto {
   @Min(50)
   dailyPrice?: number;
 
+  @ApiPropertyOptional({ nullable: true })
+  @ValidateIf((_, v) => v !== null && v !== undefined)
+  @IsInt()
+  @Min(1)
+  weeklyPrice?: number | null;
+
   @ApiPropertyOptional()
   @IsOptional()
   @IsInt()
   @Min(1)
-  weeklyPrice?: number;
+  @Max(365)
+  minRentalDays?: number;
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -277,6 +285,33 @@ export class ToggleListingStatusDto {
   status!: ListingStatus;
 }
 
+export class BookingQuoteDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  productId!: string;
+
+  @ApiProperty({ example: '2026-12-26' })
+  @IsDateString()
+  startDate!: string;
+
+  @ApiProperty({ example: '2026-12-28' })
+  @IsDateString()
+  endDate!: string;
+
+  @ApiPropertyOptional({ enum: ['DATE', 'HOURLY'], default: 'DATE' })
+  @IsOptional()
+  @IsIn(['DATE', 'HOURLY'])
+  mode?: 'DATE' | 'HOURLY';
+
+  @ApiPropertyOptional({ example: 4 })
+  @IsOptional()
+  @IsInt()
+  @Min(2)
+  @Max(12)
+  hours?: number;
+}
+
 export class CreateBookingDto {
   @ApiProperty()
   @IsString()
@@ -291,16 +326,29 @@ export class CreateBookingDto {
   @IsDateString()
   endDate!: string;
 
+  @ApiPropertyOptional({ enum: ['DATE', 'HOURLY'] })
+  @IsOptional()
+  @IsIn(['DATE', 'HOURLY'])
+  mode?: 'DATE' | 'HOURLY';
+
+  @ApiPropertyOptional({ example: 4 })
+  @IsOptional()
+  @IsInt()
+  @Min(2)
+  @Max(12)
+  hours?: number;
+
   @ApiPropertyOptional({ enum: RentalUnit, default: RentalUnit.DAILY })
   @IsOptional()
   @IsEnum(RentalUnit)
   rentalUnit?: RentalUnit;
 
-  @ApiProperty({ example: 3 })
+  @ApiPropertyOptional({ example: 3 })
+  @IsOptional()
   @IsInt()
   @Min(1)
   @Max(365)
-  quantity!: number;
+  quantity?: number;
 
   @ApiPropertyOptional({ enum: PickupMethod })
   @IsOptional()

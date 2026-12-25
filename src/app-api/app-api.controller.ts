@@ -33,7 +33,9 @@ import { normalizePhone } from '../auth/auth.module';
 import { AppAuthGuard, AuthPayload, CurrentUser } from '../common/guards';
 import { PushNotificationService } from '../notifications/push.service';
 import { ChatGateway } from '../chat/chat.gateway';
+import { calculateBookingPrice } from './booking-pricing';
 import {
+  BookingQuoteDto,
   CancelBookingDto,
   CreateAddressDto,
   CreateBookingDto,
@@ -498,6 +500,7 @@ export class AppApiController {
           ...(body.hourlyPrice !== undefined ? { hourlyPrice: body.hourlyPrice } : {}),
           ...(body.dailyPrice !== undefined ? { dailyPrice: body.dailyPrice } : {}),
           ...(body.weeklyPrice !== undefined ? { weeklyPrice: body.weeklyPrice } : {}),
+          ...(body.minRentalDays !== undefined ? { minRentalDays: body.minRentalDays } : {}),
           ...(body.securityDeposit !== undefined ? { securityDeposit: body.securityDeposit } : {}),
           ...(body.location ? { location: body.location.trim() } : {}),
           ...(body.city ? { city: body.city.trim() } : {}),
@@ -557,6 +560,83 @@ export class AppApiController {
     return { deleted: true, id };
   }
 
+  // ---- BOOKING QUOTE (PUBLIC, SINGLE SOURCE OF TRUTH) ----
+
+  @ApiOperation({ summary: 'Preview booking price and availability (server-side best-price engine)' })
+  @Post('bookings/quote')
+  async quoteBooking(@Body() body: BookingQuoteDto) {
+    const start = new Date(body.startDate);
+    const end = body.mode === 'HOURLY' ? start : new Date(body.endDate);
+    if (end < start) {
+      throw new BadRequestException('End date must be on or after start date');
+    }
+
+    const product = await this.prisma.product.findUnique({
+      where: { id: body.productId },
+      select: {
+        id: true,
+        status: true,
+        dailyPrice: true,
+        hourlyPrice: true,
+        weeklyPrice: true,
+        securityDeposit: true,
+        minRentalDays: true,
+      },
+    });
+    if (!product || product.status !== ListingStatus.APPROVED) {
+      throw new NotFoundException('Product not available for booking');
+    }
+
+    const pricing = calculateBookingPrice({
+      product,
+      startDate: start,
+      endDate: end,
+      mode: body.mode ?? 'DATE',
+      hours: body.hours,
+    });
+
+    const [blocked, overlap] = await Promise.all([
+      this.prisma.productAvailability.findFirst({
+        where: { productId: product.id, date: { gte: start, lte: pricing.effectiveEndDate } },
+        select: { id: true },
+      }),
+      this.prisma.booking.findFirst({
+        where: {
+          productId: product.id,
+          status: { in: ACTIVE_BOOKING_STATUSES },
+          startDate: { lte: pricing.effectiveEndDate },
+          endDate: { gte: start },
+        },
+        select: { id: true },
+      }),
+    ]);
+
+    const conflictReason = blocked
+      ? 'Selected dates include owner-blocked dates.'
+      : overlap
+      ? 'Selected dates overlap an existing booking. Please choose different dates.'
+      : null;
+
+    return {
+      available: !conflictReason && !pricing.validationError,
+      conflictReason,
+      appliedPlan: pricing.appliedPlan,
+      daySpan: pricing.daySpan,
+      quantity: pricing.quantity,
+      ratePerUnit: pricing.ratePerUnit,
+      breakdownLabel: pricing.breakdownLabel,
+      weeklyTip: pricing.weeklyTip,
+      rentalSubtotal: pricing.rentalSubtotal,
+      dailyEquivalentTotal: pricing.dailyEquivalentTotal,
+      savings: pricing.savings,
+      securityDeposit: pricing.securityDeposit,
+      totalPayable: pricing.totalPayable,
+      hourlyEnabled: pricing.hourlyEnabled,
+      minRentalDays: pricing.minRentalDays,
+      validationError: pricing.validationError,
+    };
+  }
+
   // ---- BOOKING LIFECYCLE (TRANSACTIONAL + OVERLAP SAFE) ----
 
   @ApiBearerAuth()
@@ -564,7 +644,7 @@ export class AppApiController {
   @Post('bookings')
   async createBooking(@CurrentUser() user: AuthPayload, @Body() body: CreateBookingDto) {
     const start = new Date(body.startDate);
-    const end = new Date(body.endDate);
+    const end = body.mode === 'HOURLY' ? start : new Date(body.endDate);
     if (end < start) throw new BadRequestException('End date must be on or after start date');
 
     return this.prisma.$transaction(async (tx) => {
@@ -576,8 +656,21 @@ export class AppApiController {
         throw new BadRequestException('You cannot book your own listing');
       }
 
+      const pricing = calculateBookingPrice({
+        product,
+        startDate: start,
+        endDate: end,
+        mode: body.mode,
+        hours: body.hours,
+        rentalUnit: body.rentalUnit,
+        quantity: body.quantity,
+      });
+      if (pricing.validationError) {
+        throw new BadRequestException(pricing.validationError);
+      }
+
       const blocked = await tx.productAvailability.findFirst({
-        where: { productId: product.id, date: { gte: start, lte: end } },
+        where: { productId: product.id, date: { gte: start, lte: pricing.effectiveEndDate } },
       });
       if (blocked) {
         throw new BadRequestException('Selected dates include owner-blocked dates');
@@ -587,52 +680,25 @@ export class AppApiController {
         where: {
           productId: product.id,
           status: { in: ACTIVE_BOOKING_STATUSES },
-          startDate: { lte: end },
+          startDate: { lte: pricing.effectiveEndDate },
           endDate: { gte: start },
         },
       });
       if (overlap) throw new BadRequestException('Selected dates overlap an existing booking');
 
       const settings = await tx.platformSetting.findUnique({ where: { id: 1 } });
-      const unit = body.rentalUnit ?? RentalUnit.DAILY;
-      const startDay = Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate());
-      const endDay = Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate());
-      const daySpan = Math.max(1, Math.floor((endDay - startDay) / 86400000) + 1);
-
-      let effectiveEnd = end;
-      let effectiveQuantity: number;
-      if (unit === RentalUnit.HOURLY) {
-        effectiveEnd = start;
-        effectiveQuantity = Math.min(12, Math.max(2, Math.floor(body.quantity || 2)));
-      } else if (unit === RentalUnit.WEEKLY) {
-        if (daySpan < product.minRentalDays) {
-          throw new BadRequestException(`Minimum rental duration is ${product.minRentalDays} day(s)`);
-        }
-        effectiveQuantity = Math.max(1, Math.ceil(daySpan / 7));
-      } else {
-        if (daySpan < product.minRentalDays) {
-          throw new BadRequestException(`Minimum rental duration is ${product.minRentalDays} day(s)`);
-        }
-        effectiveQuantity = daySpan;
-      }
 
       const allowedPickup =
         product.pickupMethod === PickupMethod.BOTH_OPTIONS
           ? body.pickupMethod ?? PickupMethod.OWNER_PICKUP
           : product.pickupMethod;
 
-      const rate =
-        unit === RentalUnit.HOURLY
-          ? product.hourlyPrice ?? Math.round(product.dailyPrice / 6)
-          : unit === RentalUnit.WEEKLY
-          ? product.weeklyPrice ?? product.dailyPrice * 6
-          : product.dailyPrice;
-      const rentalSubtotal = rate * effectiveQuantity;
+      const rentalSubtotal = pricing.rentalSubtotal;
       const commissionRate = settings?.commissionPercent ?? 10;
       const platformCommission = Math.round((rentalSubtotal * commissionRate) / 100);
       const paymentFee = Math.round((rentalSubtotal * (settings?.paymentFeePercent ?? 2)) / 100);
       const ownerEarnings = rentalSubtotal - platformCommission;
-      const totalPayable = rentalSubtotal + product.securityDeposit;
+      const totalPayable = pricing.totalPayable;
 
       const booking = await tx.booking.create({
         data: {
@@ -641,17 +707,17 @@ export class AppApiController {
           renterId: user.sub,
           ownerId: product.ownerId,
           startDate: start,
-          endDate: effectiveEnd,
-          rentalUnit: unit,
-          quantity: effectiveQuantity,
+          endDate: pricing.effectiveEndDate,
+          rentalUnit: pricing.appliedPlan,
+          quantity: pricing.quantity,
           pickupMethod: allowedPickup,
-          ratePerUnit: rate,
+          ratePerUnit: pricing.ratePerUnit,
           rentalSubtotal,
           commissionRate,
           platformCommission,
           paymentFee,
           ownerEarnings,
-          securityDeposit: product.securityDeposit,
+          securityDeposit: pricing.securityDeposit,
           totalPayable,
           status: BookingStatus.PENDING,
           handoverOtp: otp4(),
