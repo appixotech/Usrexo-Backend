@@ -1508,8 +1508,9 @@ export class AppApiController {
   @UseGuards(AppAuthGuard)
   @Get('payments')
   getMyPayments(@CurrentUser() user: AuthPayload) {
+    // Strictly renter payments (owner income lives in GET /owner/earnings)
     return this.prisma.payment.findMany({
-      where: { OR: [{ renterId: user.sub }, { booking: { ownerId: user.sub } }] },
+      where: { renterId: user.sub },
       include: { booking: { select: { code: true, product: { select: { name: true } } } } },
       orderBy: { createdAt: 'desc' },
     });
