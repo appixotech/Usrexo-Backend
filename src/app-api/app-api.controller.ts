@@ -595,13 +595,39 @@ export class AppApiController {
 
       const settings = await tx.platformSetting.findUnique({ where: { id: 1 } });
       const unit = body.rentalUnit ?? RentalUnit.DAILY;
+      const startDay = Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate());
+      const endDay = Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate());
+      const daySpan = Math.max(1, Math.floor((endDay - startDay) / 86400000) + 1);
+
+      let effectiveEnd = end;
+      let effectiveQuantity: number;
+      if (unit === RentalUnit.HOURLY) {
+        effectiveEnd = start;
+        effectiveQuantity = Math.min(12, Math.max(2, Math.floor(body.quantity || 2)));
+      } else if (unit === RentalUnit.WEEKLY) {
+        if (daySpan < product.minRentalDays) {
+          throw new BadRequestException(`Minimum rental duration is ${product.minRentalDays} day(s)`);
+        }
+        effectiveQuantity = Math.max(1, Math.ceil(daySpan / 7));
+      } else {
+        if (daySpan < product.minRentalDays) {
+          throw new BadRequestException(`Minimum rental duration is ${product.minRentalDays} day(s)`);
+        }
+        effectiveQuantity = daySpan;
+      }
+
+      const allowedPickup =
+        product.pickupMethod === PickupMethod.BOTH_OPTIONS
+          ? body.pickupMethod ?? PickupMethod.OWNER_PICKUP
+          : product.pickupMethod;
+
       const rate =
         unit === RentalUnit.HOURLY
           ? product.hourlyPrice ?? Math.round(product.dailyPrice / 6)
           : unit === RentalUnit.WEEKLY
           ? product.weeklyPrice ?? product.dailyPrice * 6
           : product.dailyPrice;
-      const rentalSubtotal = rate * Math.max(1, body.quantity);
+      const rentalSubtotal = rate * effectiveQuantity;
       const commissionRate = settings?.commissionPercent ?? 10;
       const platformCommission = Math.round((rentalSubtotal * commissionRate) / 100);
       const paymentFee = Math.round((rentalSubtotal * (settings?.paymentFeePercent ?? 2)) / 100);
@@ -615,10 +641,10 @@ export class AppApiController {
           renterId: user.sub,
           ownerId: product.ownerId,
           startDate: start,
-          endDate: end,
+          endDate: effectiveEnd,
           rentalUnit: unit,
-          quantity: Math.max(1, body.quantity),
-          pickupMethod: body.pickupMethod ?? PickupMethod.OWNER_PICKUP,
+          quantity: effectiveQuantity,
+          pickupMethod: allowedPickup,
           ratePerUnit: rate,
           rentalSubtotal,
           commissionRate,
