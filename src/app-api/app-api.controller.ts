@@ -1399,23 +1399,55 @@ export class AppApiController {
     @CurrentUser() user: AuthPayload,
     @Body() body: CreateConversationDto,
   ) {
+    let productId = body.productId;
+    let ownerId = body.ownerId;
+    let renterId = user.sub;
+    const bookingId = body.bookingId;
+
+    if (bookingId) {
+      const booking = await this.prisma.booking.findUnique({
+        where: { id: bookingId },
+        select: { id: true, productId: true, ownerId: true, renterId: true },
+      });
+      if (!booking) throw new NotFoundException('Booking not found');
+      if (booking.ownerId !== user.sub && booking.renterId !== user.sub) {
+        throw new ForbiddenException('Not a participant in this booking');
+      }
+      // Always derive true participants from the booking so owners never open a self-chat
+      productId = booking.productId;
+      ownerId = booking.ownerId;
+      renterId = booking.renterId;
+    }
+
+    if (ownerId === renterId) {
+      throw new BadRequestException('You cannot start a conversation with yourself');
+    }
+
     const existing = await this.prisma.conversation.findFirst({
       where: {
-        productId: body.productId,
+        productId,
         OR: [
-          { renterId: user.sub, ownerId: body.ownerId },
-          { ownerId: user.sub, renterId: body.ownerId },
+          { renterId, ownerId },
+          { renterId: ownerId, ownerId: renterId },
         ],
       },
     });
-    if (existing) return existing;
+    if (existing) {
+      if (bookingId && !existing.bookingId) {
+        return this.prisma.conversation.update({
+          where: { id: existing.id },
+          data: { bookingId },
+        });
+      }
+      return existing;
+    }
 
     return this.prisma.conversation.create({
       data: {
-        productId: body.productId,
-        ownerId: body.ownerId,
-        renterId: user.sub,
-        bookingId: body.bookingId,
+        productId,
+        ownerId,
+        renterId,
+        bookingId,
       },
     });
   }
