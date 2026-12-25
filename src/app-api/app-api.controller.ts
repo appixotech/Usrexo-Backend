@@ -484,10 +484,12 @@ export class AppApiController {
 
     const settings = await this.prisma.platformSetting.findUnique({ where: { id: 1 } });
     const criticalChanged = Boolean(body.name || body.description || body.categoryId || body.images);
-    const nextStatus =
-      criticalChanged && !settings?.autoApproveListings && product.status === ListingStatus.APPROVED
-        ? ListingStatus.PENDING_APPROVAL
-        : product.status;
+    const resubmitRejected = product.status === ListingStatus.REJECTED;
+    const nextStatus = resubmitRejected
+      ? ListingStatus.PENDING_APPROVAL
+      : criticalChanged && !settings?.autoApproveListings && product.status === ListingStatus.APPROVED
+      ? ListingStatus.PENDING_APPROVAL
+      : product.status;
 
     return this.prisma.$transaction(async (tx) => {
       if (body.images) {
@@ -512,6 +514,7 @@ export class AppApiController {
           ...(body.availabilityStart ? { availabilityStart: new Date(body.availabilityStart) } : {}),
           ...(body.availabilityEnd ? { availabilityEnd: new Date(body.availabilityEnd) } : {}),
           status: nextStatus,
+          ...(resubmitRejected ? { rejectionReason: null } : {}),
           ...(body.images
             ? { images: { create: body.images.map((url, sortOrder) => ({ url, sortOrder })) } }
             : {}),
