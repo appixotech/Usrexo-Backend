@@ -43,6 +43,8 @@ export class AdminApiController {
       pendingProducts,
       totalBookings,
       openReports,
+      pendingPayouts,
+      heldDepositsCount,
       commissionAgg,
       heldDepositsAgg,
     ] = await Promise.all([
@@ -53,6 +55,12 @@ export class AdminApiController {
       this.prisma.booking.count(),
       this.prisma.reportDispute.count({
         where: { status: { in: [ReportStatus.OPEN, ReportStatus.UNDER_REVIEW] } },
+      }),
+      this.prisma.payout.count({
+        where: { status: { in: [PayoutStatus.PENDING, PayoutStatus.PROCESSING] } },
+      }),
+      this.prisma.payment.count({
+        where: { depositStatus: DepositStatus.HELD },
       }),
       this.prisma.payment.aggregate({ _sum: { commissionAmount: true } }),
       this.prisma.payment.aggregate({
@@ -67,6 +75,8 @@ export class AdminApiController {
       pendingProducts,
       totalBookings,
       openReports,
+      pendingPayouts,
+      heldDepositsCount,
       platformRevenue: commissionAgg._sum.commissionAmount ?? 0,
       depositsHeld: heldDepositsAgg._sum.depositAmount ?? 0,
     };
