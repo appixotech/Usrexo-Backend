@@ -37,7 +37,10 @@ export class PushNotificationService {
         tokens,
         notification: { title, body },
         data: data ?? {},
-        android: { priority: 'high' },
+        android: {
+          priority: 'high',
+          notification: { clickAction: 'FLUTTER_NOTIFICATION_CLICK' },
+        },
         apns: { payload: { aps: { sound: 'default' } } },
       });
 

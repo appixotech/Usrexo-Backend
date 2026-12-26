@@ -190,7 +190,11 @@ export class AdminApiController {
           type: NotificationType.SYSTEM,
         },
       });
-      await this.push.sendToUser(updated.ownerId, title, message, { type: 'LISTING', productId: updated.id });
+      await this.push.sendToUser(updated.ownerId, title, message, {
+        type: 'LISTING',
+        productId: updated.id,
+        screen: body.status === ListingStatus.APPROVED ? 'product' : 'my_items',
+      });
     }
     return updated;
   }
@@ -452,6 +456,7 @@ export class AdminApiController {
       await this.push.sendToUser(updated.ownerId, title, message, {
         type: 'PAYMENT',
         bookingId: updated.bookingId,
+        screen: 'earnings',
       });
     }
     return updated;
@@ -536,7 +541,9 @@ export class AdminApiController {
       });
       await this.push.sendToUser(updated.reporterId, title, message, {
         type: updated.targetType === ReportTargetType.BOOKING ? 'BOOKING' : 'SYSTEM',
-        ...(updated.targetType === ReportTargetType.BOOKING ? { bookingId: updated.targetId } : {}),
+        ...(updated.targetType === ReportTargetType.BOOKING
+          ? { bookingId: updated.targetId }
+          : { screen: 'support' }),
       });
     }
     return updated;

@@ -1091,7 +1091,7 @@ export class AppApiController {
         booking.renterId,
         body.decision === 'accept' ? 'Booking accepted!' : 'Booking declined',
         `Update for booking ${booking.code}`,
-        { bookingId: booking.id },
+        { type: 'BOOKING', bookingId: booking.id },
       );
       return updated;
     });
@@ -1278,7 +1278,7 @@ export class AppApiController {
       booking.ownerId,
       'Booking confirmed & paid!',
       `Renter paid for ${booking.code}. Ready for OTP handover.`,
-      { bookingId: booking.id },
+      { type: 'BOOKING', bookingId: booking.id },
     );
     return result;
   }
