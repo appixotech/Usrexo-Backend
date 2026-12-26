@@ -1540,8 +1540,8 @@ export class AppApiController {
   @ApiBearerAuth()
   @UseGuards(AppAuthGuard)
   @Get('conversations')
-  getConversations(@CurrentUser() user: AuthPayload) {
-    return this.prisma.conversation.findMany({
+  async getConversations(@CurrentUser() user: AuthPayload) {
+    const conversations = await this.prisma.conversation.findMany({
       where: { OR: [{ renterId: user.sub }, { ownerId: user.sub }] },
       include: {
         product: { select: { id: true, name: true, images: { take: 1, orderBy: { sortOrder: 'asc' } } } },
@@ -1551,6 +1551,19 @@ export class AppApiController {
       },
       orderBy: { lastMessageAt: 'desc' },
     });
+    if (conversations.length === 0) return [];
+
+    const unreadGroups = await this.prisma.message.groupBy({
+      by: ['conversationId'],
+      where: {
+        conversationId: { in: conversations.map((c) => c.id) },
+        senderId: { not: user.sub },
+        read: false,
+      },
+      _count: { _all: true },
+    });
+    const unreadMap = new Map(unreadGroups.map((g) => [g.conversationId, g._count._all]));
+    return conversations.map((c) => ({ ...c, unreadCount: unreadMap.get(c.id) ?? 0 }));
   }
 
   @ApiBearerAuth()
