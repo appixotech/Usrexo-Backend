@@ -418,6 +418,31 @@ export class AdminApiController {
     @Param('id') id: string,
     @Body() body: { status: PayoutStatus; utrRef?: string },
   ) {
+    const existing = await this.prisma.payout.findUnique({
+      where: { id },
+      include: {
+        owner: {
+          select: {
+            payoutMethod: true,
+            payoutUpiId: true,
+            payoutAccountNumber: true,
+          },
+        },
+      },
+    });
+    if (!existing) throw new NotFoundException('Payout not found');
+
+    if (body.status === PayoutStatus.PAID) {
+      const hasUpi = existing.owner?.payoutMethod === 'UPI' && Boolean(existing.owner?.payoutUpiId?.trim());
+      const hasBank =
+        existing.owner?.payoutMethod === 'BANK' && Boolean(existing.owner?.payoutAccountNumber?.trim());
+      if (!hasUpi && !hasBank) {
+        throw new BadRequestException(
+          'Owner has not linked a UPI ID or Bank Account yet. Ask the owner to add payout details before marking PAID.',
+        );
+      }
+    }
+
     const cleanedUtr = typeof body.utrRef === 'string' ? body.utrRef.trim().slice(0, 80) : '';
     const updated = await this.prisma.payout.update({
       where: { id },

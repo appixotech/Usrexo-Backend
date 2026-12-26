@@ -27,17 +27,54 @@ describe('BookingJobsService', () => {
     expect(notifCreate).toHaveBeenCalled();
   });
 
-  it('queues COMPLETED payouts after 24h cooling window', async () => {
-    const updateMany = jest.fn().mockResolvedValue({ count: 3 });
-    const prisma: any = { payout: { updateMany } };
+  it('queues only linked-owner COMPLETED payouts and reminds unlinked owners', async () => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const notifCreate = jest.fn().mockResolvedValue({});
+    const prisma: any = {
+      payout: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 'po-ready',
+            ownerId: 'u-1',
+            bookingId: 'b-1',
+            netPayout: 1000,
+            booking: { code: 'USX-1001' },
+            owner: { payoutMethod: 'UPI', payoutUpiId: 'owner@okaxis', payoutAccountNumber: null },
+          },
+          {
+            id: 'po-unlinked',
+            ownerId: 'u-2',
+            bookingId: 'b-2',
+            netPayout: 1500,
+            booking: { code: 'USX-1002' },
+            owner: { payoutMethod: null, payoutUpiId: null, payoutAccountNumber: null },
+          },
+        ]),
+        updateMany,
+      },
+      notification: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: notifCreate,
+      },
+    };
     const push: any = { sendToUser: jest.fn().mockResolvedValue(undefined) };
     const jobs = new BookingJobsService(prisma, push);
     const count = await jobs.queueCompletedPayouts(new Date());
-    expect(count).toBe(3);
-    expect(updateMany).toHaveBeenCalledWith(
+    expect(count).toBe(1);
+    expect(updateMany).toHaveBeenCalledWith({
+      where: { id: { in: ['po-ready'] }, status: PayoutStatus.PENDING },
+      data: { status: PayoutStatus.PROCESSING },
+    });
+    expect(notifCreate).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: { status: PayoutStatus.PROCESSING },
+        data: expect.objectContaining({ userId: 'u-2', bookingId: 'b-2' }),
       }),
+    );
+    expect(push.sendToUser).toHaveBeenCalledWith(
+      'u-2',
+      expect.any(String),
+      expect.stringContaining('USX-1002'),
+      expect.objectContaining({ screen: 'earnings' }),
     );
   });
 });

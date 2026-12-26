@@ -531,7 +531,7 @@ export class AppApiController {
       if (!/^[a-zA-Z0-9._-]{2,64}@[a-zA-Z]{2,32}$/.test(upi)) {
         throw new BadRequestException('Enter a valid UPI ID (e.g. name@okaxis)');
       }
-      return this.prisma.user.update({
+      const updated = await this.prisma.user.update({
         where: { id: user.sub },
         data: {
           payoutMethod: 'UPI',
@@ -549,6 +549,14 @@ export class AppApiController {
           payoutIfsc: true,
         },
       });
+      await this.prisma.payout.updateMany({
+        where: {
+          ownerId: user.sub,
+          status: { in: [PayoutStatus.PENDING, PayoutStatus.PROCESSING, PayoutStatus.ON_HOLD] },
+        },
+        data: { bankAccount: `UPI: ${upi}` },
+      });
+      return updated;
     }
 
     const accountName = (body.accountName ?? '').trim();
@@ -564,7 +572,7 @@ export class AppApiController {
       throw new BadRequestException('Enter a valid 11-character IFSC code (e.g. HDFC0001234)');
     }
 
-    return this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id: user.sub },
       data: {
         payoutMethod: 'BANK',
@@ -582,6 +590,14 @@ export class AppApiController {
         payoutIfsc: true,
       },
     });
+    await this.prisma.payout.updateMany({
+      where: {
+        ownerId: user.sub,
+        status: { in: [PayoutStatus.PENDING, PayoutStatus.PROCESSING, PayoutStatus.ON_HOLD] },
+      },
+      data: { bankAccount: `A/C ••••${accountNumber.slice(-4)} (${ifsc})` },
+    });
+    return updated;
   }
 
   @ApiBearerAuth()

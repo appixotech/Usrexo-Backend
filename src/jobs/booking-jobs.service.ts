@@ -144,14 +144,69 @@ export class BookingJobsService implements OnModuleInit, OnModuleDestroy {
     return active.length;
   }
 
-  /** Move COMPLETED bookings' PENDING payouts to PROCESSING after a 24h cooling period */
+  /**
+   * Move COMPLETED bookings' PENDING payouts to PROCESSING after a 24h cooling period
+   * — ONLY when the owner has linked a UPI ID or Bank Account.
+   * For unlinked owners, keep PENDING and send a single payout-setup reminder.
+   */
   async queueCompletedPayouts(now = new Date()): Promise<number> {
     const cutoff = new Date(now.getTime() - 24 * 3600 * 1000);
-    const res = await this.prisma.payout.updateMany({
+    const eligible = await this.prisma.payout.findMany({
       where: {
         status: PayoutStatus.PENDING,
         booking: { status: BookingStatus.COMPLETED, updatedAt: { lt: cutoff } },
       },
+      include: {
+        booking: { select: { code: true } },
+        owner: {
+          select: {
+            payoutMethod: true,
+            payoutUpiId: true,
+            payoutAccountNumber: true,
+          },
+        },
+      },
+      take: 100,
+    });
+    if (eligible.length === 0) return 0;
+
+    const readyIds: string[] = [];
+    for (const po of eligible) {
+      const hasUpi = po.owner?.payoutMethod === 'UPI' && Boolean(po.owner?.payoutUpiId?.trim());
+      const hasBank = po.owner?.payoutMethod === 'BANK' && Boolean(po.owner?.payoutAccountNumber?.trim());
+      if (hasUpi || hasBank) {
+        readyIds.push(po.id);
+        continue;
+      }
+
+      // Send one-time reminder per booking asking owner to link payout details
+      const reminderTitle = 'Add UPI / Bank to receive payout';
+      const alreadyReminded = await this.prisma.notification.findFirst({
+        where: { userId: po.ownerId, bookingId: po.bookingId, title: reminderTitle },
+        select: { id: true },
+      });
+      if (!alreadyReminded) {
+        const message = `Your ₹${po.netPayout} payout for ${po.booking?.code || 'your rental'} is ready! Add your UPI ID or Bank Account in Earnings & Payouts.`;
+        await this.prisma.notification.create({
+          data: {
+            userId: po.ownerId,
+            title: reminderTitle,
+            message,
+            type: NotificationType.PAYMENT,
+            bookingId: po.bookingId,
+          },
+        });
+        await this.push.sendToUser(po.ownerId, reminderTitle, message, {
+          type: 'PAYMENT',
+          bookingId: po.bookingId,
+          screen: 'earnings',
+        });
+      }
+    }
+
+    if (readyIds.length === 0) return 0;
+    const res = await this.prisma.payout.updateMany({
+      where: { id: { in: readyIds }, status: PayoutStatus.PENDING },
       data: { status: PayoutStatus.PROCESSING },
     });
     return res.count;
