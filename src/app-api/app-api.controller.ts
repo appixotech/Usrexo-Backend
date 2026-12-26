@@ -140,6 +140,7 @@ export class AppApiController {
         where: { status: ListingStatus.APPROVED, featured: true },
         select: {
           id: true,
+          ownerId: true,
           name: true,
           dailyPrice: true,
           hourlyPrice: true,
@@ -158,6 +159,7 @@ export class AppApiController {
         where: { status: ListingStatus.APPROVED },
         select: {
           id: true,
+          ownerId: true,
           name: true,
           dailyPrice: true,
           weeklyPrice: true,
