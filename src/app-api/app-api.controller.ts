@@ -198,6 +198,8 @@ export class AppApiController {
     @Query('lat') latRaw?: string,
     @Query('lng') lngRaw?: string,
     @Query('radiusKm') radiusKmRaw?: string,
+    @Query('startDate') startDateRaw?: string,
+    @Query('endDate') endDateRaw?: string,
     @Query('sort') sort?: 'popular' | 'nearest' | 'price_low' | 'price_high',
   ) {
     const userLat = latRaw !== undefined && latRaw !== '' ? Number(latRaw) : NaN;
@@ -229,12 +231,40 @@ export class AppApiController {
       ];
     }
 
+    // Scalable DB-level availability filter when caller supplies startDate & endDate
+    if (startDateRaw && endDateRaw) {
+      const reqStart = new Date(startDateRaw);
+      const reqEnd = new Date(endDateRaw);
+      if (
+        !Number.isNaN(reqStart.getTime()) &&
+        !Number.isNaN(reqEnd.getTime()) &&
+        reqEnd >= reqStart
+      ) {
+        where.bookings = {
+          none: {
+            status: { in: ACTIVE_BOOKING_STATUSES },
+            startDate: { lte: reqEnd },
+            endDate: { gte: reqStart },
+          },
+        };
+        where.blockedDates = {
+          none: {
+            date: { gte: reqStart, lte: reqEnd },
+          },
+        };
+      }
+    }
+
     const orderBy: any =
       sort === 'price_low'
         ? { dailyPrice: 'asc' }
         : sort === 'price_high'
         ? { dailyPrice: 'desc' }
         : { bookingCount: 'desc' };
+
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
 
     const rows = await this.prisma.product.findMany({
       where,
@@ -243,16 +273,54 @@ export class AppApiController {
         images: { orderBy: { sortOrder: 'asc' } },
         category: true,
         owner: { select: { id: true, name: true, rating: true, kycStatus: true } },
+        bookings: {
+          where: {
+            status: { in: ACTIVE_BOOKING_STATUSES },
+            endDate: { gte: todayStart },
+          },
+          select: { startDate: true, endDate: true },
+          orderBy: { startDate: 'asc' },
+          take: 5,
+        },
       },
     });
 
-    // Compute rounded distanceKm & strip exact private lat/lng (Airbnb-style privacy)
-    let mapped = rows.map(({ lat, lng, ...pub }) => {
+    // Compute rounded distanceKm, live availability & strip private lat/lng + raw bookings
+    let mapped = rows.map(({ lat, lng, bookings, ...pub }) => {
       const distanceKm =
         hasCoords && lat != null && lng != null ? haversineKm(userLat, userLng, lat, lng) : null;
+
+      let isBookedNow = false;
+      let nextAvailableDate: string | null = null;
+      if (bookings.length > 0) {
+        const coversToday = bookings.find(
+          (b) => b.startDate <= todayEnd && b.endDate >= todayStart,
+        );
+        if (coversToday) {
+          isBookedNow = true;
+          // Walk contiguous back-to-back active bookings to report accurate next free day
+          let freeAfter = new Date(coversToday.endDate);
+          freeAfter.setDate(freeAfter.getDate() + 1);
+          freeAfter.setHours(0, 0, 0, 0);
+          for (const b of bookings) {
+            const bStart = new Date(b.startDate);
+            bStart.setHours(0, 0, 0, 0);
+            const bEnd = new Date(b.endDate);
+            bEnd.setHours(0, 0, 0, 0);
+            if (bStart <= freeAfter && bEnd >= freeAfter) {
+              freeAfter = new Date(bEnd);
+              freeAfter.setDate(freeAfter.getDate() + 1);
+            }
+          }
+          nextAvailableDate = freeAfter.toISOString();
+        }
+      }
+
       return {
         ...pub,
         distanceKm,
+        isBookedNow,
+        nextAvailableDate,
       };
     });
 
@@ -818,6 +886,113 @@ export class AppApiController {
     return { deleted: true, id };
   }
 
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @ApiOperation({ summary: 'Get owner-blocked dates and active booked ranges for a listing' })
+  @Get('owner/listings/:id/blocked-dates')
+  async getListingBlockedDates(@CurrentUser() user: AuthPayload, @Param('id') id: string) {
+    const product = await this.prisma.product.findUnique({ where: { id }, select: { ownerId: true } });
+    if (!product || product.ownerId !== user.sub) throw new ForbiddenException('Not listing owner');
+
+    const today = new Date();
+    today.setUTCHours(0, 0, 0, 0);
+
+    const [blockedDates, bookedRanges] = await Promise.all([
+      this.prisma.productAvailability.findMany({
+        where: { productId: id, date: { gte: today } },
+        orderBy: { date: 'asc' },
+      }),
+      this.prisma.booking.findMany({
+        where: {
+          productId: id,
+          status: { in: ACTIVE_BOOKING_STATUSES },
+          endDate: { gte: today },
+        },
+        select: { id: true, code: true, startDate: true, endDate: true, status: true },
+        orderBy: { startDate: 'asc' },
+      }),
+    ]);
+
+    return { blockedDates, bookedRanges };
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @ApiOperation({ summary: 'Block one or more calendar dates for personal use / maintenance' })
+  @Post('owner/listings/:id/blocked-dates')
+  async addListingBlockedDates(
+    @CurrentUser() user: AuthPayload,
+    @Param('id') id: string,
+    @Body() body: { startDate?: string; endDate?: string; reason?: string },
+  ) {
+    const product = await this.prisma.product.findUnique({ where: { id }, select: { ownerId: true } });
+    if (!product || product.ownerId !== user.sub) throw new ForbiddenException('Not listing owner');
+
+    const startRaw = (body.startDate ?? '').trim();
+    const endRaw = (body.endDate ?? startRaw).trim();
+    if (!startRaw) throw new BadRequestException('startDate is required');
+
+    const start = new Date(`${startRaw.slice(0, 10)}T00:00:00.000Z`);
+    const end = new Date(`${endRaw.slice(0, 10)}T00:00:00.000Z`);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) {
+      throw new BadRequestException('Provide a valid date range');
+    }
+
+    const daysDiff = Math.floor((end.getTime() - start.getTime()) / (24 * 3600 * 1000)) + 1;
+    if (daysDiff > 90) {
+      throw new BadRequestException('You can block up to 90 days at a time');
+    }
+
+    const overlap = await this.prisma.booking.findFirst({
+      where: {
+        productId: id,
+        status: { in: ACTIVE_BOOKING_STATUSES },
+        startDate: { lte: new Date(`${endRaw.slice(0, 10)}T23:59:59.999Z`) },
+        endDate: { gte: start },
+      },
+      select: { code: true },
+    });
+    if (overlap) {
+      throw new ConflictException(
+        `Cannot block dates that overlap active booking ${overlap.code}.`,
+      );
+    }
+
+    const reason = (body.reason ?? '').trim().slice(0, 120) || 'Blocked by owner';
+    const rows: { productId: string; date: Date; reason: string }[] = [];
+    for (let i = 0; i < daysDiff; i++) {
+      const d = new Date(start.getTime() + i * 24 * 3600 * 1000);
+      rows.push({ productId: id, date: d, reason });
+    }
+
+    await this.prisma.productAvailability.createMany({
+      data: rows,
+      skipDuplicates: true,
+    });
+    this.invalidateHomeCache();
+
+    return { added: rows.length };
+  }
+
+  @ApiBearerAuth()
+  @UseGuards(AppAuthGuard)
+  @ApiOperation({ summary: 'Unblock a previously blocked calendar date' })
+  @Delete('owner/listings/:id/blocked-dates/:dateId')
+  async removeListingBlockedDate(
+    @CurrentUser() user: AuthPayload,
+    @Param('id') id: string,
+    @Param('dateId') dateId: string,
+  ) {
+    const product = await this.prisma.product.findUnique({ where: { id }, select: { ownerId: true } });
+    if (!product || product.ownerId !== user.sub) throw new ForbiddenException('Not listing owner');
+
+    await this.prisma.productAvailability.deleteMany({
+      where: { id: dateId, productId: id },
+    });
+    this.invalidateHomeCache();
+    return { deleted: true, id: dateId };
+  }
+
   // ---- BOOKING QUOTE (PUBLIC, SINGLE SOURCE OF TRUTH) ----
 
   @ApiOperation({ summary: 'Preview booking price and availability (server-side best-price engine)' })
@@ -1070,49 +1245,92 @@ export class AppApiController {
     const nextStatus =
       body.decision === 'accept' ? BookingStatus.PAYMENT_PENDING : BookingStatus.REJECTED;
 
-    return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.booking.update({
-        where: { id },
-        data: {
-          status: nextStatus,
-          paymentDueBy: body.decision === 'accept' ? new Date(Date.now() + 24 * 3600 * 1000) : null,
-          timeline: {
-            create:
-              body.decision === 'accept'
-                ? [
-                    { status: 'ACCEPTED', note: 'Owner accepted booking request', actorId: user.sub },
-                    {
-                      status: 'PAYMENT_PENDING',
-                      note: `Awaiting payment of ₹${booking.totalPayable}`,
-                      actorId: user.sub,
-                    },
-                  ]
-                : [{ status: 'REJECTED', note: 'Owner declined booking request', actorId: user.sub }],
-          },
-        },
-        include: { timeline: true },
-      });
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        if (body.decision === 'accept') {
+          const [blocked, overlap] = await Promise.all([
+            tx.productAvailability.findFirst({
+              where: {
+                productId: booking.productId,
+                date: { gte: booking.startDate, lte: booking.endDate },
+              },
+              select: { id: true },
+            }),
+            tx.booking.findFirst({
+              where: {
+                id: { not: booking.id },
+                productId: booking.productId,
+                status: { in: ACTIVE_BOOKING_STATUSES },
+                startDate: { lte: booking.endDate },
+                endDate: { gte: booking.startDate },
+              },
+              select: { id: true, code: true },
+            }),
+          ]);
+          if (blocked) {
+            throw new ConflictException(
+              'These dates are currently blocked on your calendar. Unblock them or decline this request.',
+            );
+          }
+          if (overlap) {
+            throw new ConflictException(
+              `These dates are already reserved for booking ${overlap.code}. Please decline this request or coordinate different dates.`,
+            );
+          }
+        }
 
-      await tx.notification.create({
-        data: {
-          userId: booking.renterId,
-          title: body.decision === 'accept' ? 'Booking accepted! Pay to confirm' : 'Booking declined',
-          message:
-            body.decision === 'accept'
-              ? `Booking ${booking.code} was accepted. Complete payment within 24 hrs to unlock Handover OTP.`
-              : `Booking ${booking.code} was declined by the owner.`,
-          type: NotificationType.BOOKING,
-          bookingId: booking.id,
-        },
+        const updated = await tx.booking.update({
+          where: { id },
+          data: {
+            status: nextStatus,
+            paymentDueBy: body.decision === 'accept' ? new Date(Date.now() + 24 * 3600 * 1000) : null,
+            timeline: {
+              create:
+                body.decision === 'accept'
+                  ? [
+                      { status: 'ACCEPTED', note: 'Owner accepted booking request', actorId: user.sub },
+                      {
+                        status: 'PAYMENT_PENDING',
+                        note: `Awaiting payment of ₹${booking.totalPayable}`,
+                        actorId: user.sub,
+                      },
+                    ]
+                  : [{ status: 'REJECTED', note: 'Owner declined booking request', actorId: user.sub }],
+            },
+          },
+          include: { timeline: true },
+        });
+
+        await tx.notification.create({
+          data: {
+            userId: booking.renterId,
+            title: body.decision === 'accept' ? 'Booking accepted! Pay to confirm' : 'Booking declined',
+            message:
+              body.decision === 'accept'
+                ? `Booking ${booking.code} was accepted. Complete payment within 24 hrs to unlock Handover OTP.`
+                : `Booking ${booking.code} was declined by the owner.`,
+            type: NotificationType.BOOKING,
+            bookingId: booking.id,
+          },
+        });
+        await this.push.sendToUser(
+          booking.renterId,
+          body.decision === 'accept' ? 'Booking accepted!' : 'Booking declined',
+          `Update for booking ${booking.code}`,
+          { type: 'BOOKING', bookingId: booking.id },
+        );
+        return updated;
       });
-      await this.push.sendToUser(
-        booking.renterId,
-        body.decision === 'accept' ? 'Booking accepted!' : 'Booking declined',
-        `Update for booking ${booking.code}`,
-        { type: 'BOOKING', bookingId: booking.id },
-      );
-      return updated;
-    });
+    } catch (err: any) {
+      if (err instanceof ConflictException) throw err;
+      const msg = String(err?.message || '');
+      if (err?.code === '23P01' || msg.includes('no_overlapping_active_bookings')) {
+        throw new ConflictException(
+          'These dates were just reserved for another booking. Please decline this request.',
+        );
+      }
+      throw err;
+    }
   }
 
   @ApiBearerAuth()
